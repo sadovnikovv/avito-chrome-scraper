@@ -105,6 +105,8 @@ class Job:
         self.cards_done = 0
         self.cards_total = 0
         self.files: dict[str, str] = {}
+        self.final_message = None  # итог после остановки/ошибки: показывается вместо шага сбора
+        self.feed: list[dict] = []   # последние найденные объявления: строка для ленты в UI
         self.error = None
         self.thread = None
         self.ch = None
@@ -120,9 +122,14 @@ class Job:
         self._stop.set()
 
     def active(self):
+        """Идёт ли сбор (поток жив и не отдан принудительной остановке)."""
         if getattr(self, "_thread_abandoned", False):
             return False
         return self.thread is not None and self.thread.is_alive()
+
+    def started(self):
+        """Сбор уже запущен хотя бы раз (даже если сразу упал) — для «Стоп» и UI."""
+        return self.thread is not None
 
     def _stopping(self):
         return self._stop.is_set()
@@ -139,10 +146,13 @@ class Job:
 
     def status(self):
         return {
-            "id": self.id, "active": self.active(), "phase": self.phase, "message": self.message,
+            "id": self.id, "active": self.active(), "started": self.started(),
+            "phase": self.phase, "message": self.final_message or self.message,
             "list_done": self.list_done, "cards_done": self.cards_done, "cards_total": self.cards_total,
             "files": {k: f"/api/jobs/{self.id}/download/{k}" for k in self.files},
             "error": self.error,
+            "feed": self.feed[-15:],
+            "found": len(self.list_total),
         }
 
     # ------------------------------------------------------------ пайплайн
@@ -156,7 +166,8 @@ class Job:
             self.message = f"Готово: {len(self.list_total)} объявлений"
         except chrome_driver.StoppedError:
             self.save_partial()
-            self.message = f"Остановлено. Сохранено: {len(self.list_total)} объявлений, {self.cards_done} карточек"
+            self.final_message = (f"Остановлено. Сохранено: {len(self.list_total)} объявлений, "
+                                  f"{self.cards_done} карточек из {self.cards_total}")
             self.phase = "stopped"
         except Exception as e:  # noqa: BLE001
             self.error = str(e) if isinstance(e, chrome_driver.BlockedError) else f"{type(e).__name__}: {e}"
@@ -259,6 +270,8 @@ class Job:
             for x in new:
                 seen.add(x["avito_id"])
             self.list_total.extend(new)
+            for x in new[:10]:
+                self._feed(x.get("title"), x.get("price_rub"), "выдача", x.get("url"))
             self.list_done = p
             self._save("list.json", self.list_total)
             self.log(f"  найдено {len(items)}, новых {len(new)}, всего {len(self.list_total)}, "
@@ -306,6 +319,8 @@ class Job:
                 f.write(line + "\n")
                 f.flush()
                 self.cards_done = i
+                self._feed(rec.get("title") or rec.get("list_title"),
+                           rec.get("price_rub") or rec.get("list_price_rub"), "карточка", it["url"])
                 if i % 10 == 0 or i == len(todo):
                     self.log(f"  {i}/{len(todo)} [{rec.get('fetch_status')}] "
                              f"{(rec.get('title') or rec.get('list_title') or '')[:60]}")
@@ -324,7 +339,8 @@ class Job:
         try:
             self.save_partial()
         finally:
-            self.message = f"Остановлено. Сохранено: {len(self.list_total)} объявлений, {self.cards_done} карточек"
+            self.final_message = (f"Остановлено. Сохранено: {len(self.list_total)} объявлений, "
+                                  f"{self.cards_done} карточек из {self.cards_total}")
             self.phase = "stopped"
 
     def save_partial(self):
@@ -340,6 +356,12 @@ class Job:
             self.log(f"Не удалось собрать итоговые файлы: {e}")
         self._save("state.json", {"settings": self.settings, "phase": self.phase,
                                   "list": len(self.list_total), "cards": self.cards_done})
+
+    def _feed(self, title, price, where, url):
+        if not title:
+            return
+        self.feed.append({"title": str(title)[:90], "price": price, "where": where, "url": url})
+        self.feed = self.feed[-100:]
 
     def _save(self, name, data):
         try:

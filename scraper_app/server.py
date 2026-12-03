@@ -48,6 +48,7 @@ def _load_or_make_token() -> str:
 
 TOKEN = _load_or_make_token()
 _current: jobs.Job | None = None
+_last_job: "jobs.Job | None" = None  # последний запущенный сбор: «Стоп» и лог работают и после ошибки
 _lock = threading.Lock()
 
 
@@ -75,17 +76,57 @@ def static_file(name):
 @app.get("/api/status")
 def status():
     with _lock:
-        return jsonify(current=_current.status() if _current else None)
+        cur = _current.status() if _current else None
+    if cur is None:
+        cur = _last_job_status()  # после перезапуска: показать прошлый запуск и его файлы
+    return jsonify(current=cur)
+
+
+def _last_job_status():
+    """Краткий итог последнего запуска, чтобы блок прогресса не был пустым после перезапуска."""
+    try:
+        import json as _js
+        dirs = sorted([d for d in paths.runs_dir().iterdir() if d.is_dir()], reverse=True)
+        if not dirs:
+            return None
+        d = dirs[0]
+        files = {k: f"/api/jobs/{d.name}/download/{k}" for k in ("csv", "xlsx", "json")
+                 if (d / f"result.{k}").exists()}
+        return {"id": d.name, "active": False, "phase": "done" if files else "stopped",
+                "message": "Последний запуск (программа была перезапущена)", "list_done": 0,
+                "cards_done": 0, "cards_total": 0, "files": files, "error": None}
+    except Exception:
+        return None
 
 
 @app.get("/api/log")
 def log():
     since = int(request.args.get("since", 0))
     with _lock:
-        if not _current:
+        job = _current or _last_job
+        if not job:
             return jsonify(text="", next=0)
-        text, n = _current.log_text(since)
+        text, n = job.log_text(since)
     return jsonify(text=text, next=n)
+
+
+@app.get("/api/monitor")
+def monitor():
+    """Наблюдение за окном Chrome до запуска: для блока «Прогресс» и живой ленты."""
+    try:
+        from . import browser_bridge
+        if not browser_bridge.is_alive():
+            return jsonify(alive=False, state=None)
+        ch = browser_bridge.get()
+        tab = next((t for t in ch.tabs() if "avito.ru" in t["url"]), None)
+        if not tab:
+            return jsonify(alive=True, state=None, url="")
+        st = ch.challenge_state()
+        is_search = "q=" in tab["url"] or "?" in tab["url"]
+        return jsonify(alive=True, url=tab["url"], challenge=bool(st.get("challenge")),
+                       search=is_search)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(alive=False, state=None, error=str(e))
 
 
 # ------------------------------------------------------------------ сбор
@@ -97,6 +138,7 @@ def start():
         if _current and _current.active():
             return jsonify(error="Сбор уже идёт"), 409
         _current = jobs.Job(s, on_finish=_on_job_finish)
+        _last_job = _current
         _current.start()
     return jsonify(ok=True, id=_current.id)
 
@@ -124,7 +166,7 @@ def _on_job_finish(job):
 @app.post("/api/stop")
 def stop():
     with _lock:
-        job = _current
+        job = _current or _last_job
     print("[STOP] получена команда остановки", flush=True)
     if job:
         job.stop()

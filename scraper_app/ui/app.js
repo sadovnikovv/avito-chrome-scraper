@@ -3,14 +3,19 @@ const $ = (id) => document.getElementById(id);
 
 async function api(path, opts = {}) {
   const sep = path.includes("?") ? "&" : "?";
-  const res = await fetch(path + sep + "token=" + encodeURIComponent(TOKEN), opts);
+  const res = await fetch(path + sep + "token=" + encodeURIComponent(TOKEN), { cache: "no-store", ...opts });
   if (!res.ok) {
-    let msg = res.statusText;
-    try { msg = (await res.json()).error || msg; } catch (_) {}
+    let msg = res.statusText || ("HTTP " + res.status);
+    try { msg = (await res.json()).error || msg; } catch (_) { msg = (await res.text().catch(() => msg)).slice(0, 120) || msg; }
     throw new Error(msg);
   }
   const ct = res.headers.get("content-type") || "";
   return ct.includes("application/json") ? res.json() : res;
+}
+
+// опрос статуса: каждая часть отдельно и с защитой — сбой одной не гасит весь прогресс
+async function apiSafe(path) {
+  try { return await api(path); } catch (e) { return { __error: String(e.message || e) }; }
 }
 
 function toast(text, err = false) {
@@ -37,53 +42,110 @@ function settings() {
 let logSince = 0;
 let pendingStart = false; // отправлен /api/start — ждём появления сбора в статусе
 
+const PHASE_RU = {
+  idle: "Ожидание", browser: "Подключение к Chrome", list: "Сбор страниц выдачи",
+  cards: "Открываю карточки", export: "Готовлю файлы", done: "Готово",
+  stopped: "Остановлено", error: "Ошибка",
+};
+
+function money(p) {
+  if (p === null || p === undefined || p === "") return "";
+  return Number(p).toLocaleString("ru-RU") + " ₽";
+}
+
+function setChk(id, state, text) {
+  const el = $(id);
+  el.classList.remove("on", "warn");
+  if (state) el.classList.add(state);  // "on" | "warn" | null
+  if (text) el.querySelector("span").textContent = text;
+}
+
+function renderFeed(items) {
+  const box = $("feed");
+  if (!items || !items.length) {
+    if (!box.dataset.done) box.innerHTML = '<p class="muted small">Пока ничего — нажмите «Начать сбор».</p>';
+    return;
+  }
+  box.innerHTML = items.slice().reverse().map(x => `
+    <div class="feed-item"><a href="${x.url}" target="_blank" title="${x.title}">${x.title}</a>
+      <span class="price">${money(x.price)}</span><span class="tag">${x.where === "карточка" ? "карточка" : "выдача"}</span></div>`).join("");
+}
+
 async function refreshStatus() {
-  try {
-    const [st, br, ch] = await Promise.all([api("/api/status"), api("/api/browser/state"), api("/api/browser/challenge")]);
-    const cur = st.current;
-    const pill = $("browserPill");
-    const starting = cur && cur.active && cur.phase === "browser";
-    pill.textContent = br.alive ? "Chrome программы открыт"
-      : starting ? "Запускаю Chrome…" : "Chrome не открыт";
-    pill.className = "pill " + (br.alive || starting ? "on" : "off");
-    $("btnOpen").disabled = false;
-    if (ch.challenge) {
-      pill.textContent = "Авито: пройдите проверку";
-      pill.className = "pill warn";
+  try { await _refreshStatus(); } catch (e) { console.error("refresh:", e); }
+}
+
+async function _refreshStatus() {
+  const [st, br, ch, mon] = await Promise.all([
+    apiSafe("/api/status"), apiSafe("/api/browser/state"),
+    apiSafe("/api/browser/challenge"), apiSafe("/api/monitor"),
+  ]);
+
+  const cur = st && st.current;
+  const phase = cur ? cur.phase : null;
+  const active = !!(cur && cur.active);
+  const starting = active && phase === "browser";
+
+  // индикатор браузера в шапке
+  const pill = $("browserPill");
+  const alive = !!(br && br.alive) || starting || (cur && cur.active && ["list", "cards"].includes(phase));
+  pill.textContent = alive ? "Chrome программы открыт" : starting ? "Запускаю Chrome…" : "Chrome не открыт";
+  pill.className = "pill " + (alive || starting ? "on" : "off");
+  if (ch && ch.challenge) {
+    pill.textContent = "Авито: пройдите проверку";
+    pill.className = "pill warn";
+  }
+
+  // шаги до/во время сбора
+  setChk("chkBrowser", alive ? "on" : null);
+  setChk("chkSearch", (alive && mon && mon.search) ? "on" : null,
+         (alive && mon && mon.search) ? "Поиск Авито найден в Chrome" : "Поиск Авито в Chrome ещё не открыт");
+  const chal = !!(ch && ch.challenge);
+  setChk("chkChallenge", chal ? "warn" : (alive ? "on" : null),
+         chal ? "Проверка Авито — пройдите её в окне Chrome" : "Проверки Авито нет");
+
+  // кнопки
+  $("btnStart").disabled = active || pendingStart;
+  const stopBusy = pendingStart || active;
+  $("btnStop").disabled = !stopBusy;
+  if (!stopBusy) pendingStart = false;
+
+  // заголовок и прогресс
+  if (cur) {
+    $("stage").textContent = cur.message || PHASE_RU[phase] || phase;
+    $("cList").textContent = cur.list_done || 0;
+    $("cCards").textContent = cur.cards_done || 0;
+    $("cCardsTotal").textContent = cur.cards_total || 0;
+    $("cFound").textContent = cur.found || 0;
+    let pct = 0;
+    if (phase === "list") pct = cur.list_done ? Math.min(30, 5 + cur.list_done * 3) : 3;
+    else if (phase === "cards") pct = 30 + (cur.cards_total ? cur.cards_done / cur.cards_total : 0) * 65;
+    else if (phase === "export") pct = 97;
+    else if (["done", "stopped"].includes(phase)) pct = 100;
+    else if (phase === "error") pct = 0;
+    $("barFill").style.width = pct + "%";
+    $("pct").textContent = Math.round(pct) + "%";
+
+    const f = $("files");
+    const keys = Object.keys(cur.files || {});
+    f.innerHTML = keys.length ? "" : '<p class="muted small">Файлы появятся после сбора или остановки.</p>';
+    for (const k of keys) {
+      const a = document.createElement("a");
+      a.href = cur.files[k] + "&token=" + encodeURIComponent(TOKEN);
+      a.innerHTML = `<span class="btn">Скачать ${k.toUpperCase()}</span>`;
+      f.appendChild(a);
     }
+    renderFeed(cur.feed || (window._feed || []));
+    if (cur.feed) window._feed = cur.feed;
 
-    // «Стоп» активна, пока сервер ЗАПУСКАЕТ сбор (даже если фоновый поток ещё не стартовал)
-    const stopBusy = pendingStart || (cur && (cur.active || cur.phase === "browser"));
-    $("btnStop").disabled = !stopBusy;
-    if (!stopBusy) pendingStart = false;
-
-    if (cur) {
-      window._active = cur.active;
-      $("stage").textContent = cur.message || cur.phase;
-      $("cList").textContent = cur.list_done;
-      $("cCards").textContent = cur.cards_done;
-      $("cCardsTotal").textContent = cur.cards_total || 0;
-      let pct = 0;
-      if (cur.phase === "list") pct = 35;
-      else if (cur.phase === "cards") pct = 40 + (cur.cards_total ? cur.cards_done / cur.cards_total : 1) * 55;
-      else if (["export", "done", "stopped", "error"].includes(cur.phase)) pct = cur.phase === "export" ? 97 : 100;
-      $("barFill").style.width = pct + "%";
-      $("btnStart").disabled = !!cur.active;
-
-      const f = $("files"); f.innerHTML = "";
-      for (const [k, url] of Object.entries(cur.files || {})) {
-        const a = document.createElement("a");
-        a.href = url + "&token=" + encodeURIComponent(TOKEN);
-        a.innerHTML = `<span class="btn">Скачать ${k.toUpperCase()}</span>`;
-        f.appendChild(a);
-      }
-      if (cur.phase === "error" && !cur._shown) { cur._shown = 1; toast(cur.error || "Ошибка", true); loadHistory(); }
-      if (["done", "stopped"].includes(cur.phase) && !cur.active && !cur._shown) { cur._shown = 1; loadHistory(); }
-      if (cur.active || cur.phase === "error") loadLog();
-    } else {
-      $("btnStart").disabled = false;
-    }
-  } catch (e) { /* сервер перезапускается */ }
+    if (active) loadLog();
+    if (cur.phase === "error" && !cur._shown) { cur._shown = 1; toast(cur.error || "Ошибка", true); loadHistory(); }
+    if (["done", "stopped"].includes(cur.phase) && !active && !cur._shown) { cur._shown = 1; loadHistory(); }
+  } else {
+    $("stage").textContent = alive ? "Готов к сбору" : "Нажмите «1. Открыть браузер»";
+    $("barFill").style.width = "0%";
+    $("pct").textContent = "0%";
+  }
 }
 
 async function loadLog() {
@@ -91,6 +153,7 @@ async function loadLog() {
     const r = await api("/api/log?since=" + logSince);
     if (r.text) {
       const log = $("log");
+      if (!logSince) log.textContent = "";  // первый опрос — начинаем с чистого листа
       log.textContent += r.text;
       log.scrollTop = log.scrollHeight;
     }
@@ -208,7 +271,8 @@ $("portableProfile").onchange = async () => {
   } catch (e) { toast(e.message, true); }
 };
 
+window.addEventListener("error", (e) => console.error("UI error:", e.message));
 refreshStatus();
 loadHistory();
 loadProfileInfo();
-setInterval(refreshStatus, 1200);
+setInterval(() => refreshStatus().catch(e => console.error("refresh:", e)), 1200);

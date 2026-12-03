@@ -138,3 +138,22 @@ code.path { display: block; background: #f1f5f9; border: 1px solid var(--line); 
 .switch-row { display: flex; align-items: center; gap: 8px; font-weight: 500; margin: 0 0 6px; cursor: pointer; }
 .switch-row input[type=checkbox] { width: 16px; height: 16px; margin: 0; flex: none; }
 .field .muted { margin: 0 0 4px; }
+
+/* прогресс */
+.pct { text-align: right; font-size: 12px; color: var(--muted); margin-top: 4px; }
+.counter { display: flex; flex-direction: column; }
+.counter .num { font-size: 26px; font-weight: 800; line-height: 1.1; }
+.counter .of { font-size: 15px; font-weight: 600; color: var(--muted); }
+.checklist { display: grid; gap: 6px; margin: 6px 0 4px; }
+.chk { display: flex; align-items: center; gap: 8px; font-size: 13px; color: var(--muted); }
+.chk i { width: 10px; height: 10px; border-radius: 50%; background: #cbd5e1; flex: none; }
+.chk.on { color: var(--ink); } .chk.on i { background: var(--green); }
+.chk.warn { color: #92400e; } .chk.warn i { background: var(--amber); }
+.progress-card h3 { font-size: 13px; margin: 18px 0 8px; color: #334155; text-transform: uppercase; letter-spacing: .03em; }
+.feed { display: grid; gap: 6px; max-height: 230px; overflow: auto; }
+.feed-item { display: flex; justify-content: space-between; gap: 10px; padding: 7px 10px; border: 1px solid var(--line);
+  border-radius: 9px; font-size: 13px; background: #fbfcfe; }
+.feed-item .price { font-weight: 700; white-space: nowrap; }
+.feed-item a { color: inherit; text-decoration: none; }
+.feed-item a:hover { color: var(--blue); }
+.feed-item .tag { font-size: 11px; color: var(--muted); }

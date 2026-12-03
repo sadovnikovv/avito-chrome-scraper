@@ -36,16 +36,33 @@
   </section>
 
   <main class="grid">
-    <section class="card">
+    <section class="card progress-card">
       <h2>Прогресс</h2>
+
       <div class="stage" id="stage">Ожидание</div>
       <div class="bar"><div id="barFill"></div></div>
+      <div class="pct" id="pct">0%</div>
+
       <div class="counters">
-        <div><span class="num" id="cList">0</span><span class="muted"> страниц выдачи</span></div>
-        <div><span class="num" id="cCards">0</span><span class="muted"> / <span id="cCardsTotal">0</span> карточек</span></div>
+        <div class="counter"><span class="num" id="cList">0</span><span class="muted">страниц выдачи</span></div>
+        <div class="counter"><span class="num"><span id="cCards">0</span><span class="of">/ <span id="cCardsTotal">0</span></span></span><span class="muted">карточек</span></div>
+        <div class="counter"><span class="num" id="cFound">0</span><span class="muted">объявлений найдено</span></div>
       </div>
-      <div class="files" id="files"></div>
-      <pre class="log" id="log"></pre>
+
+      <div class="checklist">
+        <div class="chk" id="chkBrowser"><i></i><span>Chrome программы открыт</span></div>
+        <div class="chk" id="chkSearch"><i></i><span>Поиск Авито найден в Chrome</span></div>
+        <div class="chk" id="chkChallenge"><i></i><span>Проверка Авито · страницы выдачи</span></div>
+      </div>
+
+      <h3>Что нашлось</h3>
+      <div class="feed" id="feed"><p class="muted small">Пока ничего — нажмите «Начать сбор».</p></div>
+
+      <h3>Файлы результата</h3>
+      <div class="files" id="files"><p class="muted small">Появятся после сбора или остановки.</p></div>
+
+      <h3>Журнал</h3>
+      <pre class="log" id="log">Здесь будет журнал работы сбора.</pre>
     </section>
 
     <section class="card">
