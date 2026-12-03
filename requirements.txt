@@ -1,0 +1,8 @@
+# Avito Scraper — Python-зависимости
+flask>=3.0
+selenium>=4.20
+requests>=2.31
+openpyxl>=3.1
+
+# Только для сборки .exe (не нужен для запуска из исходников):
+#   pyinstaller>=6.0

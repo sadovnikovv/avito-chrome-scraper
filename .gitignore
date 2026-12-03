@@ -1,0 +1,22 @@
+# Собранная программа и артефакты PyInstaller
+dist/
+build/
+*.spec
+
+# Личные данные: профиль Chrome, куки, токены, выгрузки, журналы
+AvitoScraper_данные/
+chrome_profile/
+*.zip
+token.txt
+runs/
+logs/
+app.log
+*.log
+*.jsonl
+*.csv.bak
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/

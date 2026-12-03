@@ -1,0 +1,321 @@
+# -*- coding: utf-8 -*-
+"""Локальный веб-сервер: UI + API. Слушает только 127.0.0.1, доступ по токену из адреса."""
+import os
+import secrets
+import socket
+import threading
+import webbrowser
+
+from flask import Flask, jsonify, request, send_from_directory, abort
+
+from . import browser_bridge
+from . import job as jobs
+from . import paths
+
+app = Flask(__name__, static_folder=None)
+app.config["MAX_CONTENT_LENGTH"] = 2 * 1024 ** 3  # профиль бывает большой
+
+def _token_file():
+    try:
+        from .paths import app_root
+        return app_root() / "token.txt"
+    except Exception:
+        return None
+
+
+def _load_or_make_token() -> str:
+    """Постоянный токен в папке данных: адрес <?token=...> работает и после перезапуска программы."""
+    env = os.environ.get("AVITO_SERVER_TOKEN")
+    if env:
+        return env
+    f = _token_file()
+    try:
+        if f and f.exists() and f.read_text(encoding="utf-8").strip():
+            return f.read_text(encoding="utf-8").strip()
+    except Exception:
+        pass
+    tok = secrets.token_urlsafe(16)
+    try:
+        if f:
+            f.write_text(tok, encoding="utf-8")
+    except Exception:
+        pass
+    return tok
+
+
+TOKEN = _load_or_make_token()
+_current: jobs.Job | None = None
+_lock = threading.Lock()
+
+
+@app.before_request
+def _gate():
+    if request.path.startswith("/api/"):
+        t = request.args.get("token") or request.headers.get("X-Token")
+        if t != TOKEN:
+            abort(403)
+
+
+@app.get("/")
+def index():
+    if request.args.get("token") != TOKEN:
+        abort(403, "Откройте приложение через ярлык")
+    return send_from_directory(paths.ui_dir(), "index.html")
+
+
+@app.get("/static/<path:name>")
+def static_file(name):
+    return send_from_directory(paths.ui_dir(), name)
+
+
+# ------------------------------------------------------------------ статус
+@app.get("/api/status")
+def status():
+    with _lock:
+        return jsonify(current=_current.status() if _current else None)
+
+
+@app.get("/api/log")
+def log():
+    since = int(request.args.get("since", 0))
+    with _lock:
+        if not _current:
+            return jsonify(text="", next=0)
+        text, n = _current.log_text(since)
+    return jsonify(text=text, next=n)
+
+
+# ------------------------------------------------------------------ сбор
+@app.post("/api/start")
+def start():
+    global _current
+    s = request.get_json(force=True) or {}
+    with _lock:
+        if _current and _current.active():
+            return jsonify(error="Сбор уже идёт"), 409
+        _current = jobs.Job(s, on_finish=_on_job_finish)
+        _current.start()
+    return jsonify(ok=True, id=_current.id)
+
+
+def _on_job_finish(job):
+    # окно Chrome НЕ закрываем; вкладки: [Окно программы] | [поиск Авито]
+    try:
+        import threading as _th
+
+        def _arrange():
+            try:
+                from . import browser_bridge
+                browser_bridge.arrange_tabs(browser_bridge.get(), None)
+                ch = browser_bridge.get()
+                ch.find_tab(ui_url())
+                ch.move_ui_tab_first()
+            except Exception:
+                pass
+
+        _th.Thread(target=_arrange, daemon=True).start()
+    except Exception:
+        pass
+
+
+@app.post("/api/stop")
+def stop():
+    with _lock:
+        if _current:
+            _current.stop()
+    return jsonify(ok=True)
+
+
+# ------------------------------------------------------------------ окно Chrome программы
+@app.post("/api/browser/open")
+def browser_open():
+    try:
+        threading.Thread(target=browser_bridge.open_avito, daemon=True).start()
+        return jsonify(ok=True)
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error=f"{type(e).__name__}: {e}"), 500
+
+
+@app.get("/api/browser/challenge")
+def browser_challenge():
+    try:
+        if not browser_bridge.is_alive():
+            return jsonify(alive=False, challenge=False, url="")
+        ch = browser_bridge.get()
+        st = ch.challenge_state()
+        st["alive"] = True
+        return jsonify(st)
+    except Exception:
+        return jsonify(alive=False, challenge=False, url="")
+
+
+@app.get("/api/browser/state")
+def browser_state():
+    # «браузер открыт» = окно программы живо ИЛИ идёт сбор в программе (даже пока Chrome стартует)
+    alive = browser_bridge.is_alive() or bool(_current and _current.active())
+    return jsonify(alive=alive)
+
+
+def start_job(settings: dict) -> dict:
+    global _current
+    with _lock:
+        if _current and _current.active():
+            return {"error": "Сбор уже идёт"}
+        _current = jobs.Job(settings, on_finish=lambda j: None)
+        _current.start()
+    return {"ok": True, "id": _current.id}
+
+
+def serve_close():
+    global _current
+    with _lock:
+        if _current:
+            _current.stop()
+
+
+@app.post("/api/browser/close")
+def browser_close():
+    return jsonify(ok=True)
+
+
+# ------------------------------------------------------------------ прошлые запуски и файлы
+@app.get("/api/jobs")
+def list_jobs():
+    out = []
+    for d in sorted(paths.runs_dir().iterdir(), reverse=True):
+        if d.is_dir():
+            out.append({"id": d.name,
+                        "rows": _count_lines(d / "cards.jsonl"),
+                        "has_result": (d / "result.xlsx").exists()})
+    return jsonify(jobs=out[:50])
+
+
+def _count_lines(p):
+    try:
+        with open(p, encoding="utf-8") as f:
+            return sum(1 for line in f if line.strip())
+    except OSError:
+        return 0
+
+
+@app.get("/api/jobs/<job_id>/download/<kind>")
+def download(job_id, kind):
+    names = {"csv": "result.csv", "xlsx": "result.xlsx", "json": "result.json"}
+    d = paths.runs_dir() / job_id
+    if kind not in names or not (d / names[kind]).exists():
+        abort(404)
+    return send_from_directory(str(d), names[kind], as_attachment=True,
+                               download_name=f"{job_id}.{kind}")
+
+
+# ------------------------------------------------------------------ профиль
+@app.get("/api/profile/info")
+def profile_info():
+    return jsonify(dir=str(paths.chrome_profile_dir()), portable=paths.portable_mode(),
+                   program_dir=str(paths.program_dir()))
+
+
+@app.post("/api/profile/portable")
+def profile_portable():
+    """Хранить профиль Chrome (куки, логины, история) рядом с программой или в LOCALAPPDATA."""
+    enable = bool((request.get_json(force=True) or {}).get("enable"))
+    d = paths.set_portable(enable)
+    return jsonify(ok=True, portable=paths.portable_mode(), program_dir=str(d),
+                   note="Изменение применится после перезапуска программы")
+
+
+@app.post("/api/profile/export")
+def profile_export():
+    dest = paths.app_root() / "profile_export.zip"
+    jobs.export_profile(str(dest))
+    import io
+    data = dest.read_bytes()
+    dest.unlink(missing_ok=True)
+    from flask import send_file
+    return send_file(io.BytesIO(data), as_attachment=True, download_name="avito_profile.zip",
+                     mimetype="application/zip")
+
+
+@app.post("/api/profile/import")
+def profile_import():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Файл не выбран"), 400
+    tmp = paths.app_root() / "profile_import.zip"
+    f.save(tmp)
+    try:
+        with _lock:
+            jobs.import_profile(str(tmp))
+    finally:
+        tmp.unlink(missing_ok=True)
+    return jsonify(ok=True)
+
+
+@app.post("/api/shutdown")
+def shutdown():
+    with _lock:
+        if _current:
+            _current.stop()
+    threading.Timer(0.3, lambda: os._exit(0)).start()
+    return jsonify(ok=True)
+
+
+def pick_port():
+    # AVITO_PORT пойдёт через обычный поиск: занятый порт (висящий старый сервер) просто пропускаем
+    if os.environ.get("AVITO_PORT"):
+        p = int(os.environ["AVITO_PORT"])
+        for q in range(p, p + 20):
+            with socket.socket() as s:
+                try:
+                    s.bind(("127.0.0.1", q))
+                    return q
+                except OSError:
+                    continue
+    for p in range(8765, 8790):
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", p))
+                return p
+            except OSError:
+                continue
+    with socket.socket() as s:
+        s.bind(("127.0.0.1", 0))
+        return s.getsockname()[1]
+
+
+_PORT = None
+
+
+def ui_url() -> str:
+    return f"http://127.0.0.1:{_PORT or pick_port()}/?token={TOKEN}"
+
+
+from werkzeug.serving import make_server
+
+
+def serve(open_browser=True, port: int | None = None):
+    """Поднимает сервер с 'живым' сокетом (адрес сразу доступен), окно программы — во вкладку Chrome."""
+    global _PORT
+    last_err = None
+    for candidate in range((port or pick_port()), (port or pick_port()) + 30):
+        try:
+            srv = make_server("127.0.0.1", candidate, app, threaded=True)
+            port = candidate
+            break
+        except OSError as e:
+            last_err = e
+    else:
+        raise RuntimeError(f"не удалось занять порт: {last_err}")
+    _PORT = port
+    url = ui_url()
+    if open_browser:
+        # окно программы — во вкладке Chrome программы, а не в стандартном браузере
+        def _open():
+            try:
+                from . import browser_bridge
+                browser_bridge.open_ui_tab(url)
+            except Exception:
+                webbrowser.open(url)
+        threading.Timer(1.0, _open).start()
+    print(f"[UI] {url}", flush=True)
+    srv.serve_forever()

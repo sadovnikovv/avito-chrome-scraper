@@ -1,0 +1,73 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Avito Scraper</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<div class="app">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">A</div>
+      <div>
+        <h1>Avito Scraper</h1>
+        <p class="muted">Собирает все страницы любого поиска Авито через ваш Chrome</p>
+      </div>
+    </div>
+    <span id="browserPill" class="pill off">Chrome не открыт</span>
+  </header>
+
+  <section class="card hero">
+    <div class="row hero-actions">
+      <button class="btn big" id="btnOpen">1. Открыть браузер</button>
+      <button class="btn primary big" id="btnStart">2. Начать сбор</button>
+      <button class="btn danger" id="btnStop" disabled>Стоп</button>
+    </div>
+    <p class="muted">Откроется Google Chrome и сайт avito.ru. Настройте поиск и фильтры прямо на сайте,
+       пройдите проверку Авито, если она появится, — и вернитесь сюда. Сбор читает текущую вкладку Авито
+       в этом же окне и проходит все страницы выдачи.</p>
+    <div class="opts">
+      <label class="check"><input type="checkbox" id="allPages" checked> Все страницы выдачи</label>
+      <label class="check inline-page">Только первые <input type="number" id="pages" min="1" max="500" value="3" disabled> стр.</label>
+      <label class="check"><input type="checkbox" id="fetchCards" checked> Открывать карточки (описание, продавец, характеристики)</label>
+    </div>
+  </section>
+
+  <main class="grid">
+    <section class="card">
+      <h2>Прогресс</h2>
+      <div class="stage" id="stage">Ожидание</div>
+      <div class="bar"><div id="barFill"></div></div>
+      <div class="counters">
+        <div><span class="num" id="cList">0</span><span class="muted"> страниц выдачи</span></div>
+        <div><span class="num" id="cCards">0</span><span class="muted"> / <span id="cCardsTotal">0</span> карточек</span></div>
+      </div>
+      <div class="files" id="files"></div>
+      <pre class="log" id="log"></pre>
+    </section>
+
+    <section class="card">
+      <h2>Профиль Chrome</h2>
+      <p class="muted small">Экспорт сохраняет вход в Авито и куки Chrome в один файл для переноса на другой компьютер.
+        Перед импортом закройте Chrome.</p>
+      <div class="row">
+        <button class="btn ghost" id="btnExportProfile">Экспорт профиля</button>
+        <label class="btn ghost file-btn">Импорт профиля<input type="file" id="fileProfile" accept=".zip" hidden></label>
+      </div>
+      <h2 class="mt">Память браузера</h2>
+      <p class="muted small">Куки сессий, пароли и история Chrome сохраняются между запусками автоматически.
+        Профиль: <code id="profileDir">…</code></p>
+      <label class="check"><input type="checkbox" id="portableProfile"> Хранить профиль в папке программы (<span id="programDir">…</span>)
+        — для переноса на флешке</label>
+      <p class="muted small" id="portableNote"></p>
+      <h2 class="mt">Прошлые запуски</h2>
+      <div id="history" class="history"></div>
+    </section>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+<script src="/static/app.js"></script>
+</body>
+</html>
