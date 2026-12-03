@@ -30,7 +30,12 @@ UI_PREFIX = "127.0.0.1"
 
 
 def _is_ui(url: str) -> bool:
-    return UI_PREFIX in url
+    from . import server
+    return url.startswith(server.ui_url().split("?")[0])
+
+
+# Начало ссылки на форму входа Авито; на главной без входа Авито сам подставляет #login?authsrc=h
+AVITO_START = "https://www.avito.ru/#login"
 
 
 def _is_avito(url: str) -> bool:
@@ -45,6 +50,7 @@ def arrange_tabs(ch, search_url: str | None = None) -> str | None:
     Возвращает URL вкладки поиска.
     """
     from . import server
+    from urllib.parse import urlparse
     ui = server.ui_url()
     tabs = ch.tabs()
     avito_tabs = [t for t in tabs if _is_avito(t["url"])]
@@ -78,10 +84,10 @@ def ensure_ui_tab(ch, url: str) -> bool:
 
 
 def open_avito() -> chrome_driver.Chrome:
-    """Кнопка «Открыть браузер»: Chrome программы, одна вкладка программы + одна вкладка поиска Авито.
+    """Кнопка «Открыть браузер»: [Окно программы] | [Авито — форма входа/поиск].
 
-    Порядок [поиск Авито] | [окно программы] задаёт Chrome (новая вкладка всегда справа);
-    вкладку программы только дублируем «одна», а фокус оставляем на ней.
+    Ничего не пересоздаёт без нужды: лишние вкладки Авито только закрываются,
+    существующая переводится на форму входа или на заданный адрес.
     """
     with _lock:
         ch = get()
@@ -89,21 +95,25 @@ def open_avito() -> chrome_driver.Chrome:
             ch.close_intro_tabs()
             from . import server
             ensure_ui_tab(ch, server.ui_url())
-            if not any(_is_avito(u) for u in ch.urls):
-                ch.ensure_tab(chrome_driver.START_URL + "all/zapchasti_i_aksessuary?q=АКПП+L200")
-            # убрать возможные дубли: одна вкладка программы и одна Авито
-            tabs = ch.tabs()
-            seen_ui = False
-            seen_av = False
-            for t in list(tabs):
-                if "127.0.0.1" in t["url"]:
-                    if seen_ui:
-                        ch._close_tab(t["id"])
-                    seen_ui = True
-                elif _is_avito(t["url"]):
-                    if seen_av:
-                        ch._close_tab(t["id"])
-                    seen_av = True
+            avito = [t for t in ch.tabs() if _is_avito(t["url"])]
+            for extra in avito[1:]:
+                ch._close_tab(extra["id"])
+            # вкладку программы — одна; помимо нужной закрываем только такие же «окна программы»
+            ui_tabs = [t for t in ch.tabs() if _is_ui(t["url"])]
+            want = next((t for t in ui_tabs if t["url"] == server.ui_url()), ui_tabs[-1] if ui_tabs else None)
+            for t in ui_tabs:
+                if want and t["id"] != want["id"]:
+                    ch._close_tab(t["id"])
+            if not avito:
+                ch.ensure_tab(AVITO_START)
+            else:
+                tab = avito[0]
+                u = urlparse(tab["url"])
+                start_page = (u.path.strip("/") in ("", "moskva", "rossiya"))
+                if start_page and "#login" not in tab["url"]:
+                    # не входил: показать форму входа (при входе Авито сохранит куки в профиль программы)
+                    ch.find_tab(tab["url"])
+                    ch.driver.get(AVITO_START)
             ch.find_tab(server.ui_url())
         except Exception:
             pass

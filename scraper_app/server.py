@@ -129,11 +129,27 @@ def stop():
 # ------------------------------------------------------------------ окно Chrome программы
 @app.post("/api/browser/open")
 def browser_open():
+    """Открыть Chrome программы. Если на машине уже открыт чужой Chrome — сначала предупреждаем,
+    а с allow_close_other=true закрываем его (иначе Chrome перехватит запуск и вход/куки потеряются)."""
+    s = request.get_json(force=True) or {}
+    from . import chrome_driver
     try:
+        if chrome_driver.debug_alive():
+            threading.Thread(target=browser_bridge.open_avito, daemon=True).start()
+            return jsonify(ok=True)
+        if chrome_driver.other_chrome_running():
+            if not s.get("allow_close_other"):
+                return jsonify(ok=False, error="Chrome уже открыт с другим профилем — он перехватит запуск "
+                                               "и вход/куки не загрузятся. Закройте окна Chrome вручную "
+                                               "или включите галочку «Спрашивать, если Chrome открыт» и "
+                                               "нажмите «Открыть браузер» ещё раз — программа закроет Chrome "
+                                               "программы сама.")
+            chrome_driver.terminate_chrome()
+        chrome_driver.ensure_chrome()
         threading.Thread(target=browser_bridge.open_avito, daemon=True).start()
         return jsonify(ok=True)
     except Exception as e:  # noqa: BLE001
-        return jsonify(error=f"{type(e).__name__}: {e}"), 500
+        return jsonify(ok=False, error=str(e)), 500
 
 
 @app.get("/api/browser/challenge")
@@ -256,7 +272,15 @@ def shutdown():
     with _lock:
         if _current:
             _current.stop()
-    threading.Timer(0.3, lambda: os._exit(0)).start()
+    def _exit():
+        # сначала штатно закрываем Chrome программы, чтобы он записал профиль (cookies, вход, история)
+        try:
+            from . import chrome_driver
+            chrome_driver.close_program_chrome()
+        except Exception:
+            pass
+        os._exit(0)
+    threading.Timer(0.3, _exit).start()
     return jsonify(ok=True)
 
 

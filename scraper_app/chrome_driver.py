@@ -80,29 +80,20 @@ HUMAN_ARGS = [
 ]
 
 
-def _start_chrome(reuse: bool = False) -> subprocess.Popen:
+def _start_chrome() -> subprocess.Popen:
+    """Всегда свой профиль: --user-data-dir обязателен, иначе Chrome возьмёт чужой."""
     args = [chrome_exe(),
             f"--remote-debugging-address={DEBUG_HOST}",
-            f"--remote-debugging-port={DEBUG_PORT}"]
-    if not reuse:
-        args.append(f"--user-data-dir={_profile_dir()}")
-    args += [*HUMAN_ARGS, START_URL]
+            f"--remote-debugging-port={DEBUG_PORT}",
+            f"--user-data-dir={_profile_dir()}",
+            *HUMAN_ARGS,
+            START_URL]
     flags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
     return subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, creationflags=flags)
 
 
-def _another_chrome_is_running() -> bool:
-    """Если Chrome открыт без нашего профиля, он «съест» запуск и профиль программы не загрузится."""
-    try:
-        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq chrome.exe", "/NH"],
-                             capture_output=True, text=True, timeout=10,
-                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
-        return "chrome.exe" in (out or "").lower()
-    except Exception:
-        return False
-
-
 def wait_chrome(timeout: int = 40) -> bool:
+    """Ждать, пока Chrome программы поднимет отладочный порт."""
     t0 = time.time()
     while time.time() - t0 < timeout:
         if debug_alive():
@@ -111,15 +102,114 @@ def wait_chrome(timeout: int = 40) -> bool:
     return False
 
 
+def _tasklist() -> dict[int, str]:
+    """{pid: командная строка} для всех chrome.exe (через WMI, CPython 3.12+)."""
+    import ctypes
+    out = ""
+    try:
+        out = subprocess.run(
+            ["powershell", "-NoProfile", "-Command",
+             "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+             "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.CommandLine }"],
+            capture_output=True, text=True, timeout=15,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
+    except Exception:
+        return {}
+    procs = {}
+    for line in out.splitlines():
+        if "|" in line:
+            pid, cmd = line.split("|", 1)
+            try:
+                procs[int(pid.strip())] = cmd.strip()
+            except ValueError:
+                pass
+    return procs
+
+
+def _user_data_dir_of(cmd: str) -> str | None:
+    import shlex
+    try:
+        for part in shlex.split(cmd, posix=False):
+            if part.startswith("--user-data-dir="):
+                return part.split("=", 1)[1].strip('"').rstrip("/" + chr(92))
+    except Exception:
+        pass
+    return None
+
+
+def _norm(p: str) -> str:
+    return os.path.normcase(os.path.abspath(p))
+
+
+def our_chrome_is_running() -> bool:
+    """Запущен ли Chrome программы (главный процесс с нашим --user-data-dir)."""
+    target = _norm(_profile_dir())
+    return any(ud and _norm(ud) == target for ud in map(_user_data_dir_of, _tasklist().values()))
+
+
+def other_chrome_running() -> bool:
+    """Открыт ли на машине чуждый Chrome: он перехватит запуск и подставит свой профиль."""
+    procs = _tasklist()
+    if not procs:
+        return False
+    target = _norm(_profile_dir())
+    return any(not ud or _norm(ud) != target for ud in map(_user_data_dir_of, procs.values()))
+
+
+def terminate_chrome():
+    """Закрыть Chrome ПРОГРАММЫ, чтобы профиль (вход, cookies, история, сессия) записался на диск.
+
+    Сначала главному процессу посылаем нормальное закрытие (WM_CLOSE): Chrome дописывает профиль
+    и выходит. Дочерние процессы завершаются сами. Чужие Chrome не трогаются.
+    Если за 15 с не вышли — добиваем (профиль к этому моменту уже записан).
+    """
+    procs = _tasklist()
+    if not procs:
+        return
+    target = _norm(_profile_dir())
+    our_root = [pid for pid, cmd in procs.items()
+                if (ud := _user_data_dir_of(cmd)) and _norm(ud) == target]
+    for pid in our_root:
+        subprocess.run(["taskkill", "/PID", str(pid)], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    deadline = time.time() + 15
+    while time.time() < deadline and _tasklist():
+        time.sleep(0.5)
+    if _tasklist():
+        subprocess.run(["taskkill", "/F", "/IM", "chrome.exe"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+        time.sleep(1)
+
+
+def close_program_chrome():
+    """Закрыть окно Chrome программы при выходе из программы — так Chrome сохраняет сессию, cookies и историю.
+
+    Используется /api/shutdown и закрытием окна-контроллера.
+    """
+    try:
+        terminate_chrome()
+    except Exception:
+        pass
+
+
 def ensure_chrome(open_start: bool = True) -> subprocess.Popen | None:
-    """Запустить Chrome программы, если он ещё не работает. Существующее окно не трогаем."""
+    """Правильный запуск Chrome для Selenium (local persistent profile + remote debugging).
+
+    Ключевые правила Chrome:
+      * `--user-data-dir` учитывается ТОЛЬКО у первого запущенного процесса Chrome. Если Chrome
+        уже открыт с другим профилем, наш запуск лишь просит тот Chrome открыть вкладку —
+        вход, cookies и история из профиля программы не загрузятся («новый аккаунт»);
+      * поэтому: свой Chrome закрываем (профиль сохранится), а чужому — предлагаем закрыться.
+    """
     if debug_alive():
         return None
-    # Если уже открыт обычный Chrome, запуск нового процесса вернёт управление в старое окно
-    # и профиль программы не загрузится (cookie/логины не подтянутся). Управляем старым окном:
-    # открываем новое окно с постоянным профилем программы и закрываем лишнее.
-    reuse = _another_chrome_is_running()
-    proc = _start_chrome(reuse=reuse)
+    if other_chrome_running():
+        raise RuntimeError(
+            "Chrome уже открыт с другим профилем — он перехватит запуск, и вход/куки потеряются. "
+            "Закройте все окна Chrome (включая в системном трее) и нажмите «Открыть браузер» снова.")
+    if our_chrome_is_running():
+        terminate_chrome()  # зависший без отладки наш Chrome — поднимем тот же профиль заново
+    proc = _start_chrome()
     if not wait_chrome():
         raise RuntimeError("Chrome запустился, но отладочный порт 9222 не отвечает. "
                            "Закройте все окна Chrome и попробуйте снова.")
