@@ -296,8 +296,9 @@ from werkzeug.serving import make_server
 def serve(open_browser=True, port: int | None = None):
     """Поднимает сервер с 'живым' сокетом (адрес сразу доступен), окно программы — во вкладку Chrome."""
     global _PORT
+    start = port or pick_port()
     last_err = None
-    for candidate in range((port or pick_port()), (port or pick_port()) + 30):
+    for candidate in range(start, start + 30):
         try:
             srv = make_server("127.0.0.1", candidate, app, threaded=True)
             port = candidate
@@ -308,7 +309,7 @@ def serve(open_browser=True, port: int | None = None):
         raise RuntimeError(f"не удалось занять порт: {last_err}")
     _PORT = port
     url = ui_url()
-    if open_browser:
+    if open_browser and os.environ.get("AVITO_NO_OPEN") != "1":
         # окно программы — во вкладке Chrome программы, а не в стандартном браузере
         def _open():
             try:

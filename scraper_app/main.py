@@ -75,9 +75,10 @@ def show_controller():
     from tkinter import messagebox
 
     exe = sys.executable
+    # окно-контроллер 2-in-1 заменено одним процессом: сервер сам открывает вкладку в Chrome
     port = _pick_port()
-    token = os.urandom(16).hex()
-    env = dict(os.environ, AVITO_PORT=str(port), AVITO_SERVER_TOKEN=token, AVITO_NO_OPEN="1")
+    token = ""  # токен берётся из папки данных (server._load_or_make_token)
+    env = dict(os.environ, AVITO_PORT=str(port), AVITO_NO_OPEN="0")
     flags = 0
     if os.name == "nt":
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)

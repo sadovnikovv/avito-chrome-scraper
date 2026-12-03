@@ -70,37 +70,60 @@ def arrange_tabs(ch, search_url: str | None = None) -> str | None:
     return chosen["url"]
 
 
+def ensure_ui_tab(ch, url: str) -> bool:
+    """Ровно одна вкладка программы: есть — перейти к ней, нет — открыть новую слева."""
+    if ch.find_tab(url):
+        return True
+    return ch.new_tab(url, first=True)
+
+
 def open_avito() -> chrome_driver.Chrome:
-    """Кнопка «Открыть браузер»: Chrome программы + [Окно программы] | [Поиск Авито]."""
+    """Кнопка «Открыть браузер»: Chrome программы, одна вкладка программы + одна вкладка поиска Авито.
+
+    Порядок [поиск Авито] | [окно программы] задаёт Chrome (новая вкладка всегда справа);
+    вкладку программы только дублируем «одна», а фокус оставляем на ней.
+    """
     with _lock:
         ch = get()
         try:
             ch.close_intro_tabs()
             from . import server
-            start = (chrome_driver.START_URL + "all/zapchasti_i_aksessuary?q="
-                     + "АКПП+L200")
-            url = arrange_tabs(ch, None)
-            if not url or (url.rstrip("/") in ("https://www.avito.ru", "https://www.avito.ru/moskva")):
-                ch.find_tab(server.ui_url())  # новая вкладка Авито будет справа от программы
-                ch.ensure_tab(start)
-                arrange_tabs(ch, start)
-            # вкладку программы — самой левой; пользователь её видит
+            ensure_ui_tab(ch, server.ui_url())
+            if not any(_is_avito(u) for u in ch.urls):
+                ch.ensure_tab(chrome_driver.START_URL + "all/zapchasti_i_aksessuary?q=АКПП+L200")
+            # убрать возможные дубли: одна вкладка программы и одна Авито
+            tabs = ch.tabs()
+            seen_ui = False
+            seen_av = False
+            for t in list(tabs):
+                if "127.0.0.1" in t["url"]:
+                    if seen_ui:
+                        ch._close_tab(t["id"])
+                    seen_ui = True
+                elif _is_avito(t["url"]):
+                    if seen_av:
+                        ch._close_tab(t["id"])
+                    seen_av = True
             ch.find_tab(server.ui_url())
-            ch._leftmost_self = True
-            ch.move_ui_tab_first()
         except Exception:
             pass
         return ch
 
 
 def open_ui_tab(url: str) -> bool:
-    """Оставить в окне [Окно программы] | [поиск Авито], первая — программа, и показать её."""
+    """При старте программы: одна вкладка программы в начале ряда, в фокусе. Дубли закрываются."""
     with _lock:
         ch = get()
         try:
-            arrange_tabs(ch, None)
-            ch.find_tab(url)
-            ch.move_ui_tab_first()
+            tabs = ch.tabs()
+            ui_tabs = [t for t in tabs if "127.0.0.1" in t["url"]]
+            if not ui_tabs:
+                ch.new_tab(url, first=True)
+            else:
+                keep = ui_tabs[-1]["id"]
+                for t in ui_tabs[:-1]:
+                    ch._close_tab(t["id"])
+                ch.find_tab(url)
             return True
         except Exception:
             return False
