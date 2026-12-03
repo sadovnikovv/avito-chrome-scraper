@@ -6,7 +6,7 @@ Chrome запускается с постоянным профилем прог�
 Пользователь работает в обычном Chrome, сессия Авито сохраняется между запусками.
 """
 import os
-from datetime import datetime, timedelta, timezone
+import re
 import subprocess
 from contextlib import contextmanager  # noqa: F401
 import sys
@@ -21,6 +21,7 @@ from selenium.webdriver.common.by import By
 DEBUG_PORT = 9222
 DEBUG_HOST = "127.0.0.1"
 START_URL = "https://www.avito.ru/"
+FAIL_FAST_LOAD_TIMEOUT = 8  # сек: сколько драйвер ждёт document.readyState перед освобождением
 CANDIDATES = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
@@ -228,7 +229,10 @@ class Chrome:
         # Chrome уже запущен без --enable-automation (см. HUMAN_ARGS), эти опции при
         # подключении к работающему браузеру Chrome не принимает
         self.driver = webdriver.Chrome(options=opt)
-        self.driver.set_page_load_timeout(20)  # Авито грузит рекламу долго; нужное обычно готово раньше
+        # ВАЖНО: page_load_timeout держит ВЕСЬ драйвер (одна HTTP-команда за раз). Авито тянет рекламу
+        # десятками секунд — с большим таймаутом «Стоп» и статус ждут загрузку. Берём малый таймаут,
+        # а тяжёлые переходы делаем через CDP (Page.navigate), где responseReadTimeout не влияет.
+        self.driver.set_page_load_timeout(FAIL_FAST_LOAD_TIMEOUT)
         self.driver.implicitly_wait(4)
         # маскировка до выполнения скриптов страницы: нет navigator.webdriver, нормальные языки
         try:
@@ -250,8 +254,9 @@ class Chrome:
             return {}
 
     def search_tab_url(self) -> str | None:
-        """URL вкладки с поиском Авито (есть q= или /moskva?...) — никогда не вкладка программы."""
-        for u in self.urls:
+        """URL вкладки с поиском Авито (по CDP, мгновенно): никогда не вкладка программы."""
+        for t in self.tabs():
+            u = t["url"]
             if "avito.ru" in u and "127.0.0.1" not in u and ("q=" in u or "?" in u):
                 return u
         return None
@@ -295,12 +300,19 @@ class Chrome:
     def _cdp_port(self) -> str:
         return f"http://{DEBUG_HOST}:{DEBUG_PORT}"
 
-    def tabs(self) -> list[dict]:
-        """Вкладки окна в порядке слева направо (Selenium window_handles сохраняет порядок табов)."""
+    def _targets(self) -> list[dict]:
+        """Сырой список вкладок из CDP /json/list (включает webSocketDebuggerUrl)."""
         import requests
         try:
-            targets = {t.get("id"): t.get("url") or "" for t in
-                       requests.get(f"{self._cdp_port}/json/list", timeout=3).json() if t.get("type") == "page"}
+            return [t for t in requests.get(f"http://{DEBUG_HOST}:{DEBUG_PORT}/json/list", timeout=3).json()
+                    if t.get("type") == "page"]
+        except Exception:
+            return []
+
+    def tabs(self) -> list[dict]:
+        """Вкладки окна в порядке слева направо (Selenium window_handles сохраняет порядок табов)."""
+        try:
+            targets = {t.get("id"): t.get("url") or "" for t in self._targets()}
         except Exception:
             targets = {}
         try:
@@ -317,15 +329,21 @@ class Chrome:
         return pages
 
     def find_tab(self, url: str) -> bool:
-        """Переключиться на вкладку с этим адресом (по началу адреса)."""
+        """Переключиться на вкладку с этим адресом — сначала по списку CDP (без Selenium), иначе перебором."""
+        import requests
         try:
-            for h in self.driver.window_handles:
-                self.driver.switch_to.window(h)
-                if (self.driver.current_url or "").startswith(url):
-                    return True
+            cands = [t for t in self.tabs() if t["url"] == url or t["url"].startswith(url)]
+            if not cands:
+                return False
+            tab = cands[0]
+            requests.get(f"{self._cdp_port}/json/activate/{tab['id']}", timeout=3)
+            try:
+                self.driver.switch_to.window(tab["id"])
+            except Exception:
+                pass
+            return True
         except Exception:
-            pass
-        return False
+            return False
 
     def new_tab(self, url: str, first: bool = False) -> bool:
         if first:
@@ -477,13 +495,20 @@ class Chrome:
             pass
 
     def _close_tab(self, tab_id):
+        """Закрыть вкладку по id. Если активна — сначала переключаемся на другую, потом закрываем."""
         import requests
-        if tab_id == self.driver.current_window_handle:
-            return  # нельзя закрыть активную до переключения
         try:
-            requests.get(f"{self._cdp_port}/json/close/{tab_id}", timeout=3)
+            if tab_id == self.driver.current_window_handle:
+                others = [h for h in self.driver.window_handles if h != tab_id]
+                if others:
+                    try:
+                        self.driver.switch_to.window(others[0])
+                    except Exception:
+                        pass
+            r = requests.get(f"{self._cdp_port}/json/close/{tab_id}", timeout=5)
+            return r.status_code == 200
         except Exception:
-            pass
+            return False
 
     def close_intro_tabs(self):
         """Закрыть приветственную/пустую вкладку нового профиля Chrome."""
@@ -525,11 +550,167 @@ class Chrome:
         except Exception:
             return ""
 
-    def _cards_present(self) -> bool:
+    def navigate(self, url: str):
+        """Переход по ссылке через CDP: команда возвращается сразу, загрузка идёт в браузере.
+
+        Так драйвер не занят на 40+ секунд рекламой Авито, и «Стоп» срабатывает мгновенно.
+        """
         try:
-            return bool(self.driver.find_elements(By.CSS_SELECTOR, '[data-marker="item"]'))
+            self.driver.execute_cdp_cmd("Page.navigate", {"url": url})
+            return True
         except Exception:
             return False
+
+    def _ws_tab(self):
+        """WebSocket URL текущей (активной) вкладки — для прямого CDP без Selenium."""
+        raw = self._targets()
+        order = {t["id"]: t for t in self.tabs()}
+        active = [t for t in order.values() if t.get("active")]
+        pick = active[0] if active else next((t for t in order.values() if "avito.ru" in t["url"]), None)
+        if not pick:
+            return None
+        return next((r for r in raw if r.get("id") == pick["id"]), None)
+
+    def _ws_send(self, ws_url: str, method: str, params: dict, wait_result: bool = True, timeout: float = 3.0):
+        """Одна CDP-команда по WebSocket. Таймаут только на ОТПРАВКУ; результат получаем,
+        пока браузер копит события (а не рвём соединение по 2 секундам)."""
+        import json as _json
+        from websocket import create_connection  # websocket-client (зависимость selenium)
+        ws = create_connection(ws_url, timeout=1.0, enable_multithread=True)
+        try:
+            ws.send(_json.dumps({"id": 1, "method": method, "params": params}))
+            if not wait_result:
+                return None
+            ws.settimeout(timeout)
+            while True:
+                try:
+                    raw = ws.recv()
+                except Exception:
+                    return None
+                msg = _json.loads(raw)
+                if msg.get("id") == 1:
+                    if "error" in msg:
+                        raise RuntimeError(msg["error"].get("message", "CDP error"))
+                    return msg.get("result")
+        finally:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+    def navigate_and_wait(self, url: str, stop_check=None, timeout: float = 30.0, idle: float = 1.5) -> bool:
+        """Переход и ожидание страницы целиком через CDP (Selenium в это время свободен).
+
+        Возвращает True, когда страница загрузилась и на ней появились карточки (или загрузка завершена).
+        «Стоп» прерывает ожидание моментально.
+        """
+        import requests
+        tab = self._ws_tab()
+        if not tab:
+            return False
+        ws_url = tab.get("webSocketDebuggerUrl")
+        if not ws_url:
+            return False
+        try:
+            self._ws_send(ws_url, "Page.navigate", {"url": url}, wait_result=False)
+        except Exception:
+            return False
+        end = time.time() + timeout
+        last_change = time.time()
+        prev = None
+        consecutive_fail = 0
+        while time.time() < end:
+            if stop_check and stop_check():
+                raise StoppedError("остановлено пользователем")
+            if time.time() - last_change > idle and prev == "complete":
+                return True
+            try:
+                rs = self._ws_send(ws_url, "Runtime.evaluate",
+                                   {"expression": "(document.readyState || '') + '|' + document.querySelectorAll('[data-marker=\"item\"]').length",
+                                    "returnByValue": True})
+                val = ((rs or {}).get("result") or {}).get("value") or ""
+            except Exception:
+                val = ""
+                consecutive_fail += 1
+                if consecutive_fail >= 3:  # WebSocket/CDP недоступен — пусть страницу подождёт Selenium
+                    return False
+                time.sleep(0.3)
+                continue
+            consecutive_fail = 0
+            if val != prev:
+                prev = val
+                last_change = time.time()
+            state, _, cnt = (val or "||").partition("|")
+            if state == "complete" and cnt.isdigit() and int(cnt) > 0 and time.time() - last_change > 0.4:
+                return True
+            time.sleep(0.3)
+        return False
+
+    def eval_js(self, expression: str, timeout: float = 10.0):
+        """Выполнить JS на активной вкладке через CDP WebSocket — Selenium при этом свободен.
+
+        `expression` — выражение или скрипт без завершающего return: «document.title» или
+        «return document.title» (аргумент return приведётся к выражению).
+        """
+        expr = expression.strip()
+        if expr.startswith("return "):
+            expr = expr[7:].strip()
+        tab = self._ws_tab()
+        if not tab or not tab.get("webSocketDebuggerUrl"):
+            raise RuntimeError("CDP недоступен")
+        rs = self._ws_send(tab["webSocketDebuggerUrl"], "Runtime.evaluate",
+                           {"expression": expr, "returnByValue": True, "awaitPromise": False},
+                           timeout=timeout) or {}
+        inner = rs.get("result") or {}
+        if "exceptionDetails" in rs:
+            raise RuntimeError(str(rs["exceptionDetails"].get("text"))[:200])
+        return inner.get("value")
+
+    def click_next_page(self) -> bool:
+        """Клик по «следующей странице» через CDP. Chrome сам делает переход и обновляет URL."""
+        tab = self._ws_tab()
+        if not tab or not tab.get("webSocketDebuggerUrl"):
+            return False
+        js = ("(() => { const b = document.querySelector('[data-marker=\"pagination-button/nextPage\"]');"
+              " if (!b) return false; b.click(); return true; })()")
+        try:
+            return self.eval_js(js) is True
+        except Exception:
+            return False
+
+    def current_page_url(self) -> str:
+        try:
+            tab = self._ws_tab()
+            return (tab or {}).get("url") or ""
+        except Exception:
+            return ""
+
+    def is_loading(self) -> bool:
+        """Идёт ли загрузка страницы (не блокируется)."""
+        try:
+            return self.driver.execute_script("return document.readyState !== 'complete'") is True
+        except Exception:
+            return False
+
+    def stop_loading(self):
+        """Прервать текущую загрузку (реклама Авито иногда держит страницу минутами)."""
+        try:
+            self.driver.execute_cdp_cmd("Page.stopLoading", {})
+        except Exception:
+            pass
+        try:
+            self.driver.execute_script("window.stop();")
+        except Exception:
+            pass
+
+    def _cards_present(self, rounds: int = 3) -> bool:
+        """Есть ли карточки выдачи; не блокируется, если драйвер занят переходом (до 1.5 с)."""
+        for _ in range(rounds):
+            try:
+                return bool(self.driver.find_elements(By.CSS_SELECTOR, '[data-marker="item"]'))
+            except Exception:
+                time.sleep(0.5)
+        return False
 
     def is_blocked(self) -> bool:
         src = self.page_source()
@@ -570,68 +751,59 @@ def human_sleep(a=1.2, b=2.8, stop_check=None):
         time.sleep(0.1)
 
 
-def parse_listing_cards(driver) -> list:
-    """Карточки выдачи -> [{avito_id, title, price_raw, price_rub, url, geo, date_raw}]."""
-    import re
+CARD_JS = r"""
+(() => Array.from(document.querySelectorAll('[data-marker="item"]')).map(card => {
+  const t = card.querySelector('[data-marker="item-title"]');
+  if (!t) return null;
+  const a = (t.tagName === 'A' && t.href) ? t : t.querySelector('a[href]');
+  if (!a || !a.href) return null;
+  const p = card.querySelector('[itemprop="price"]') || card.querySelector('[data-marker="item-price"]');
+  let geo = null, date = null;
+  const m = card.querySelector('[data-marker="item-specific-info"]') || card.querySelector('[data-marker="item-date"]');
+  if (m) {
+    const leaf = Array.from(m.querySelectorAll('*')).filter(e => e.children.length === 0)
+      .map(e => (e.textContent || '').trim()).filter(Boolean);
+    if (leaf.length) geo = leaf[0];
+    if (leaf.length > 1) date = leaf[leaf.length - 1];
+  }
+  return {href: a.href.split('?')[0], title: (a.title || a.textContent || '').trim(),
+          price: p ? ((p.getAttribute('content') || p.textContent || '').trim()) : '', geo, date};
+}).filter(Boolean))()
+"""
+
+NEXT_JS = ("""
+(() => { const b = document.querySelector('[data-marker="pagination-button/nextPage"]');
+  return !!b && !b.disabled && !(b.className || '').includes('disabled'); })()
+""")
+
+
+def _cards_from_raw(raw) -> list:
     out, seen = [], set()
-    for card in driver.find_elements(By.CSS_SELECTOR, '[data-marker="item"]'):
-        try:
-            el = card.find_element(By.CSS_SELECTOR, '[data-marker="item-title"]')
-        except Exception:
-            continue
-        a = el
-        if el.tag_name != "a":
-            try:
-                a = el.find_element(By.CSS_SELECTOR, "a[href]")
-            except Exception:
-                continue
-        href = (a.get_attribute("href") or "").split("?")[0]
-        m = re.search(r"_(\d{5,})/?$", href)
-        if not href or not m or m.group(1) in seen:
+    for r in raw or []:
+        m = re.search(r"_(\d{5,})/?$", r.get("href") or "")
+        if not m or m.group(1) in seen:
             continue
         aid = m.group(1)
         seen.add(aid)
-        title = (a.get_attribute("title") or a.text or "").strip()
-        price_txt = ""
-        for sel in ('[itemprop="price"]', '[data-marker="item-price"]'):
-            try:
-                pe = card.find_element(By.CSS_SELECTOR, sel)
-                price_txt = pe.get_attribute("content") or pe.text
-                if price_txt:
-                    break
-            except Exception:
-                continue
-        geo = date_raw = None
-        try:
-            meta = card.find_element(By.CSS_SELECTOR, '[data-marker="item-specific-info"]')
-            parts = [x.strip() for x in meta.text.split("\n") if x.strip()]
-            if not parts:
-                parts = [x.text.strip() for x in meta.find_elements(By.CSS_SELECTOR, "*") if x.text.strip()]
-            if parts:
-                geo = parts[0]
-            if len(parts) > 1:
-                date_raw = parts[-1]
-        except Exception:
-            pass
-        digits = re.sub(r"\D", "", price_txt or "")
-        out.append({"avito_id": aid, "title": title,
-                    "price_raw": (price_txt or "").replace("\xa0", " ").strip(),
-                    "price_rub": int(digits) if digits else None,
-                    "url": href, "geo": geo, "date_raw": date_raw})
+        price = (r.get("price") or "").replace(" ", " ").strip()
+        digits = re.sub(r"\D", "", price)
+        out.append({"avito_id": aid, "title": r.get("title", ""), "price_raw": price,
+                    "price_rub": int(digits) if digits else None, "url": r["href"],
+                    "geo": r.get("geo"), "date_raw": r.get("date")})
     return out
 
 
+def parse_listing_cards(driver) -> list:
+    """Карточки выдачи -> [{avito_id, title, price_raw, price_rub, url, geo, date_raw}] (через Selenium)."""
+    return _cards_from_raw(driver.execute_script("return " + CARD_JS))
+
+
 def has_next_page(driver) -> bool:
+    """Есть ли активная кнопка «следующая страница» (через Selenium)."""
     try:
-        el = driver.find_element(By.CSS_SELECTOR, '[data-marker="pagination-button/nextPage"]')
-        cls = el.get_attribute("class") or ""
-        return el.is_enabled() and "disabled" not in cls
+        return bool(driver.execute_script("return " + NEXT_JS))
     except Exception:
-        try:
-            el = driver.find_element(By.CSS_SELECTOR, 'a[aria-label="Следующая страница"]')
-            return el.is_enabled()
-        except Exception:
-            return False
+        return False
 
 
 def with_page(url: str, page: int) -> str:
@@ -643,17 +815,10 @@ def with_page(url: str, page: int) -> str:
     return urlunparse(u._replace(query=urlencode(q, doseq=True)))
 
 
-MSK = timezone(timedelta(hours=3))
-MONTHS = {m: i for i, m in enumerate(
-    ["января", "февраля", "марта", "апреля", "мая", "июня", "июля",
-     "августа", "сентября", "октября", "ноября", "декабря"], 1)}
-
-
-
-
 def extract_item(driver, url: str, stop_check=None) -> dict:
     """Карточка объявления из данных страницы Авито (window.__staticRouterHydrationData)."""
     from ._helpers import html_to_text, parse_date, MSK
+    from datetime import datetime
     fetched_at = datetime.now(MSK).replace(microsecond=0).isoformat()
     rec = {"url": url, "fetched_at": fetched_at}
     import threading
@@ -669,24 +834,28 @@ def extract_item(driver, url: str, stop_check=None) -> dict:
                 pass
         done["v"] = True
 
-    th = threading.Thread(target=nav, daemon=True)
-    th.start()
-    t0 = time.time()
-    while not done["v"] and time.time() - t0 < 20:  # не ждём бесконечно рекламу
+    # переход через CDP: возвращается мгновенно; ждём, пока страница объявления отдаст свои данные
+    try:
+        driver.execute_cdp_cmd("Page.navigate", {"url": url})
+    except Exception:
+        th = threading.Thread(target=nav, daemon=True)
+        th.start()
+    human_sleep(0.6, 1.2, stop_check)
+    data = None
+    for attempt in range(20):  # до ~10 с
         if stop_check and stop_check():
             raise StoppedError("остановлено пользователем")
-        time.sleep(0.3)
-    if not done["v"]:
         try:
-            driver.execute_script("window.stop();")
+            data = driver.execute_script("return window.__staticRouterHydrationData || null")
         except Exception:
-            pass
-    human_sleep(0.8, 1.6, stop_check)
+            data = None
+        if data and (data.get("loaderData", {}) or {}).get("catalog-or-main-or-item"):
+            break
+        time.sleep(0.5)
     try:
         driver.execute_script("window.scrollBy(0, 700);")
     except Exception:
         pass
-    data = driver.execute_script("return window.__staticRouterHydrationData || null")
     body = driver.find_element(By.TAG_NAME, "body").text
     rec["page_title"] = driver.title
     try:
