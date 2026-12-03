@@ -1,5 +1,6 @@
 # -*- coding: utf-8 -*-
 """Локальный веб-сервер: UI + API. Слушает только 127.0.0.1, доступ по токену из адреса."""
+import json
 import os
 import secrets
 import time
@@ -44,6 +45,20 @@ def _load_or_make_token() -> str:
     except Exception:
         pass
     return tok
+
+
+def _ui_error_report():
+    """Приём ошибок JS из интерфейса (sendBeacon) — для наблюдения, без изменений в работе."""
+    try:
+        from . import observer
+        d = request.get_json(force=True, silent=True) or request.form.to_dict() or {}
+        observer.add_ui_error(d if isinstance(d, dict) else {"message": str(d)})
+    except Exception:
+        pass
+    return ("", 204)
+
+
+app.add_url_rule("/api/ui-error", "ui_error_report", _ui_error_report, methods=["POST"])
 
 
 TOKEN = _load_or_make_token()
@@ -110,6 +125,12 @@ def log():
     return jsonify(text=text, next=n)
 
 
+@app.get("/api/issues")
+def issues():
+    from . import observer
+    return jsonify(issues=observer.list_issues())
+
+
 @app.get("/api/monitor")
 def monitor():
     """Наблюдение за окном Chrome до запуска: для блока «Прогресс» и живой ленты."""
@@ -137,6 +158,8 @@ def start():
     with _lock:
         if _current and _current.active():
             return jsonify(error="Сбор уже идёт"), 409
+        from . import observer
+        observer.record("action", "Нажата кнопка «Начать сбор»", json.dumps(s, ensure_ascii=False))
         _current = jobs.Job(s, on_finish=_on_job_finish)
         _last_job = _current
         _current.start()
@@ -144,21 +167,20 @@ def start():
 
 
 def _on_job_finish(job):
-    # окно Chrome НЕ закрываем; вкладки: [Окно программы] | [поиск Авито]
+    # Вкладки пользователя НЕ закрываются и не пересоздаются. Только возвращаем фокус
+    # на окно программы с сообщением об итоге (рабочая вкладка закрывается самим Job).
     try:
         import threading as _th
 
-        def _arrange():
+        def _focus_ui():
             try:
                 from . import browser_bridge
-                browser_bridge.arrange_tabs(browser_bridge.get(), None)
                 ch = browser_bridge.get()
                 ch.find_tab(ui_url())
-                ch.move_ui_tab_first()
             except Exception:
                 pass
 
-        _th.Thread(target=_arrange, daemon=True).start()
+        _th.Thread(target=_focus_ui, daemon=True).start()
     except Exception:
         pass
 
@@ -406,6 +428,11 @@ from werkzeug.serving import make_server
 def serve(open_browser=True, port: int | None = None):
     """Поднимает сервер с 'живым' сокетом (адрес сразу доступен), окно программы — во вкладку Chrome."""
     global _PORT
+    try:
+        from . import observer
+        observer.start_watcher()
+    except Exception:
+        pass
     start = port or pick_port()
     last_err = None
     for candidate in range(start, start + 30):

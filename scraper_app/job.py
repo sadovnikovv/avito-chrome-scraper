@@ -49,18 +49,18 @@ def _wait_for(ch, stop_check, timeout: float = 30.0) -> bool:
     return False
 
 
-def _read_page(ch, driver):
-    """Карточки и признак следующей страницы: сначала CDP (мгновенно), при сбое — Selenium."""
-    try:
-        items = chrome_driver._cards_from_raw(ch.eval_js(chrome_driver.CARD_JS))
-        if items:
-            return items, bool(ch.eval_js(chrome_driver.NEXT_JS))
-    except Exception:
-        pass
+def _read_page(ch, driver, tab_id=None):
+    """Карточки и признак следующей страницы в КОНКРЕТНОЙ вкладке (по id)."""
+    if tab_id:
+        try:
+            items = chrome_driver._cards_from_raw(ch.eval_in_tab(tab_id, chrome_driver.CARD_JS))
+            return items, bool(ch.eval_in_tab(tab_id, chrome_driver.NEXT_JS))
+        except Exception:
+            return [], False
     return chrome_driver.parse_listing_cards(driver), chrome_driver.has_next_page(driver)
 
 
-def _wait_same_page(ch, stop_check, timeout: float = 30.0) -> bool:
+def _wait_same_page(ch, stop_check, timeout: float = 30.0, tab_id=None) -> bool:
     """Ждать после клика «следующая»: пока загрузятся карточки новой страницы."""
     end = time.time() + timeout
     started = time.time()
@@ -68,7 +68,7 @@ def _wait_same_page(ch, stop_check, timeout: float = 30.0) -> bool:
         if stop_check():
             raise chrome_driver.StoppedError()
         try:
-            raw = ch.eval_js(chrome_driver.CARD_JS)
+            raw = (ch.eval_in_tab(tab_id, chrome_driver.CARD_JS) if tab_id else ch.eval_js(chrome_driver.CARD_JS))
         except Exception:
             raw = None
         if raw and time.time() - started > 1.0:
@@ -156,7 +156,33 @@ class Job:
         }
 
     # ------------------------------------------------------------ пайплайн
+    def _close_work_tab(self):
+        """Закрыть ТОЛЬКО рабочую вкладку-копию (создана duplicate_current_tab).
+
+        Распознаём её точно по target id, а не по «активной» вкладке: если сбор не успел
+        создать копию (fallback), вкладка пользователя закрываться НЕ должна.
+        """
+        try:
+            if not self.ch or not getattr(self, "_work_tab", None):
+                return
+            if getattr(self, "_work_tab_closed", False):
+                return
+            wid = getattr(self, "_work_tab_id", None)
+            if not wid:
+                return
+            cur = [t for t in self.ch._targets() if t["id"] == wid]
+            if cur and "avito.ru" in (cur[0].get("url") or ""):
+                self.log("Закрываю рабочую вкладку-копию (ваша вкладка с поиском остаётся)")
+                self.ch._close_tab(wid)
+            self._work_tab_closed = True
+            if getattr(self, "_user_tab_url", ""):
+                self.ch.find_tab(self._user_tab_url)
+        except Exception:
+            pass
+
     def _run(self):
+        self._work_tab_id = None
+        self._work_tab_closed = False
         try:
             self.ch = browser_bridge.open_avito() if not browser_bridge.is_alive() else browser_bridge.get()
             self.collect_list()
@@ -182,6 +208,7 @@ class Job:
                 self.log(traceback.format_exc())
             self.phase = "error"
         finally:
+            self._close_work_tab()
             if self.on_finish:
                 try:
                     self.on_finish(self)
@@ -189,28 +216,31 @@ class Job:
                     pass
 
     def _wait_search_tab(self):
-        """Берём вкладку с поиском Авито (сниппет q= или регион). Вкладку программы не трогаем."""
+        """Выбор вкладки для сбора: активная вкладка Авито с поиском.
+
+        Правило: если пользователь смотрит вкладку Авито с поиском (есть q= или фильтры) —
+        собираем её. Если активна другая вкладка — по возможности берём последнюю
+        активную вкладку Авито с поиском, помечая это в журнале.
+        """
         ch = self.ch
-        d = ch.driver
         announced = False
         while True:
             if self._stopping():
                 raise chrome_driver.StoppedError()
+            act = next((t for t in ch.tabs() if t.get("active")), None)
+            if act and act.get("url") and "avito.ru" in act["url"] and not _is_plain_avito(act["url"]):
+                return act["url"]
             target = ch.search_tab_url()
             if target:
-                # берём последнюю активную вкладку Авито и оставляем одну — рядом с окном программы
-                # переключение на уже открытую вкладку — без похода к arrange_tabs (он может драйвер занят)
+                self.log("Активна другая вкладка — беру последнюю вкладку Авито с поиском: " + target[:120])
                 ch.find_tab(target)
-                if ch.is_blocked():
-                    self.message = "Авито показывает проверку — пройдите её в окне Chrome"
-                    if not ch.wait_challenge_passed(self._stopping):
-                        raise chrome_driver.BlockedError("Проверка Авито не пройдена — нажмите «Пройти проверку» в Chrome")
                 return target
             if not announced:
-                self.message = "Откройте в Chrome нужный поиск Авито — сбор начнётся сам"
-                self.log(self.message + " (эту вкладку «Окно программы» не используют)")
+                self.message = "Откройте в Chrome нужный поиск Авито и оставайтесь на его вкладке"
+                self.log(self.message)
                 announced = True
             time.sleep(1)
+
 
     def _goto_page(self, url: str):
         """Открыть страницу выдачи, не блокируя «Стоп»: переход идёт в отдельном потоке.
@@ -218,6 +248,8 @@ class Job:
         Возврат управления возможен в любой момент — дальше сбор ждёт карточки с таймаутом.
         """
         import threading
+        from . import observer
+        observer.record("action", f"Переход: {url[:200]}", observer.tab_closer())
         th = threading.Thread(target=_nav, args=(self.ch, url), daemon=True)
         th.start()
         for _ in range(60):  # ждём отправки команды (CDP-переход возвращается мгновенно)
@@ -238,6 +270,25 @@ class Job:
         q = {k: v for k, v in parse_qs(u.query, keep_blank_values=True).items() if k != "p"}
         self.base_url = urlunparse(u._replace(query=urlencode(q, doseq=True)))
         self.log(f"Поиск: {first}")
+        # Собираем в ОТДЕЛЬНОЙ вкладке (или в отдельном окне), чтобы не менять вкладку пользователя:
+        # сначала дублируем вкладку поиска рядом и работаем в копии.
+        # КОПИЯ вкладки поиска: сбор идёт в ней, а вкладка пользователя остаётся нетронутой
+        self._user_tab_url = first_full
+        print(f"[JOB] вкладка пользователя: {self._user_tab_url[:80]}", flush=True)
+        self._work_tab_id = ch.duplicate_current_tab(self._user_tab_url)
+        print(f"[JOB] рабочая копия: {self._work_tab_id}", flush=True)
+        if self._work_tab_id:  # сбор идёт в копии; вкладка пользователя остаётся открытой рядом
+            try:
+                import requests as _rq
+                _rq.get(f"http://{chrome_driver.DEBUG_HOST}:{chrome_driver.DEBUG_PORT}/json/activate/{self._work_tab_id}", timeout=3)
+                d.switch_to.window(self._work_tab_id)
+            except Exception:
+                pass
+        self._work_tab = bool(self._work_tab_id)
+        if self._work_tab_id:
+            self.log("Собираю в отдельной копии вкладки (ваша вкладка с поиском остаётся как была)")
+        else:
+            self.log("Копию вкладки создать не удалось — работаю во вкладке с поиском")
 
         limit = int(self.settings.get("pages") or 0)  # 0 = все страницы
         self.phase = "list"
@@ -247,25 +298,25 @@ class Job:
                 raise chrome_driver.StoppedError()
             self.message = f"Выдача: страница {p}" + (f" из {limit}" if limit else " (все страницы)")
             self.log(f"Страница {p}")
-            if p == 1:
-                ok = ch.navigate_and_wait(first_full, self._stopping)  # CDP, драйвер свободен
-                if not ok:  # CDP недоступен — короткий Selenium fallback
-                    self.log("  жду страницу через Selenium")
-                    try:
-                        ch.driver.get(first_full)
-                    except Exception:
-                        pass
-                    ok = _wait_for(ch, self._stopping, timeout=15)
-            else:
-                # клик «следующая страница»: нативный переход Авито (context= сохраняется)
-                ok = ch.click_next_page() and _wait_same_page(ch, self._stopping, timeout=30)
-                if not ok:
-                    ok = ch.navigate_and_wait(chrome_driver.with_page(self.base_url, p), self._stopping)
+            wid = getattr(self, "_work_tab_id", None)
+            page_url = first_full if p == 1 else chrome_driver.with_page(self.base_url, p)
+            ok = False
+            if wid:
+                ok = (p == 1 and ch.navigate_tab(wid, page_url, self._stopping)) or                      (p > 1 and ch.click_next_tab(wid))
+                if ok and p > 1:
+                    ok = _wait_same_page(ch, self._stopping, timeout=30, tab_id=wid)
+            if not ok:
+                self.log("  жду страницу через Selenium")
+                try:
+                    ch.driver.get(page_url)
+                except Exception:
+                    pass
+                ok = _wait_for(ch, self._stopping, timeout=15)
             if not ok:
                 self.log("  страница не загрузилась — заканчиваю выдачу")
                 break
             chrome_driver.human_sleep(0.5, 1.0, self._stopping)
-            items, nxt = _read_page(ch, d)  # одна короткая пара команд — драйвер не держится
+            items, nxt = _read_page(ch, d, wid)  # читаем ИМЕННО рабочую вкладку по id
             new = [x for x in items if x["avito_id"] not in seen]
             for x in new:
                 seen.add(x["avito_id"])
@@ -306,7 +357,8 @@ class Job:
                 try:
                     if i == 1:
                         self._search_url = self.ch.driver.current_url  # хотя бы вернуться к поиску после сбора
-                    rec = chrome_driver.extract_item(self.ch.driver, it["url"], stop_check=self._stopping)
+                    rec = chrome_driver.extract_item(self.ch.driver, it["url"], stop_check=self._stopping,
+                                                     tab_id=getattr(self, "_work_tab_id", None))
                 except chrome_driver.StoppedError:
                     raise
                 except Exception as e:  # noqa: BLE001 — одна битая карточка не останавливает сбор
@@ -642,3 +694,10 @@ def import_profile(src_zip: str) -> str:
         return str(dst)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
+
+
+def _is_plain_avito(url: str) -> bool:
+    """Главная/форма входа/регион без поиска — не считаем выбранным поиском."""
+    from urllib.parse import urlparse as _up
+    u = _up(url)
+    return u.netloc.endswith("avito.ru") and u.path.strip("/") in ("", "moskva", "rossiya") and not u.query

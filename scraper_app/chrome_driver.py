@@ -254,12 +254,26 @@ class Chrome:
             return {}
 
     def search_tab_url(self) -> str | None:
-        """URL вкладки с поиском Авито (по CDP, мгновенно): никогда не вкладка программы."""
+        """URL вкладки поиска/выдачи Авито (по CDP, мгновенно): не вкладка программы,
+        не главная и не отдельная карточка товара."""
+        from urllib.parse import urlparse as _up
+        act = None
+        first = None
         for t in self.tabs():
             u = t["url"]
-            if "avito.ru" in u and "127.0.0.1" not in u and ("q=" in u or "?" in u):
-                return u
-        return None
+            if "avito.ru" not in u or "127.0.0.1" in u:
+                continue
+            path = _up(u).path.strip("/")
+            if path in ("", "moskva", "rossiya", "moskva_i_mo") and not _up(u).query:
+                continue  # главная/форма входа
+            # карточка товара: путь из 3+ сегментов, последний с id (_\d+)
+            if re.search(r"_\d{6,}$", path):
+                continue
+            if "q=" in u or "?" in u:
+                if act is None and t.get("active"):
+                    act = u
+                first = first or u
+        return act or first
 
     def find_avito_tab(self, current_url: str | None = None) -> bool:
         """Переключиться на вкладку Авито (лучше поиска текущей). Не открывает новых окон."""
@@ -329,10 +343,11 @@ class Chrome:
         return pages
 
     def find_tab(self, url: str) -> bool:
-        """Переключиться на вкладку с этим адресом — сначала по списку CDP (без Selenium), иначе перебором."""
+        """Переключиться на вкладку с этим адресом — точное совпадение в приоритете."""
         import requests
         try:
-            cands = [t for t in self.tabs() if t["url"] == url or t["url"].startswith(url)]
+            tabs = self.tabs()
+            cands = [t for t in tabs if t["url"] == url] or [t for t in tabs if t["url"].startswith(url)]
             if not cands:
                 return False
             tab = cands[0]
@@ -410,43 +425,9 @@ class Chrome:
         return self.new_tab(url, first=first)
 
     def move_ui_tab_first(self) -> bool:
-        """Сделать вкладку программы самой левой.
-
-        CDP не умеет переставлять табы. Приём: запомнить адреса вкладок, закрыть все,
-        открыть по порядку [Окно программы] | [Авито] — так вкладка программы всегда первая.
-        """
-        import requests
-        tabs = self.tabs()
-        ui = next((t for t in tabs if "127.0.0.1" in t["url"]), None)
-        if not ui:
-            return False
-        if ui["order"] == 0 and (len(tabs) < 2 or tabs[1]["order"] == 1 and "avito.ru" in tabs[1]["url"]):
-            return True
-        keep = [ui["url"]] + [t["url"] for t in tabs if t["id"] != ui["id"] and "avito.ru" in t["url"]]
-        if len(tabs) > len(keep):  # есть посторонние вкладки — их не трогаем
-            return False
-        # закрываемся правильно: активной должна стать вкладка, которую НЕ закрываем
-        try:
-            self.driver.switch_to.window(ui["id"])
-        except Exception:
-            return False
-        for t in tabs:
-            if t["id"] == ui["id"]:
-                continue
-            try:
-                requests.get(f"{self._cdp_port}/json/close/{t['id']}", timeout=3)
-            except Exception:
-                pass
-            time.sleep(0.2)
-        # теперь единственная вкладка — программа; Авито открываем справа
-        for url in keep[1:]:
-            self.driver.switch_to.window(self.driver.window_handles[0])
-            self.new_tab(url)
-        try:
-            self.driver.switch_to.window(ui["id"])
-        except Exception:
-            pass
-        return True
+        """НЕ используется: Chrome не умеет переставлять вкладки, а пересоздание закрывало
+        пользовательские вкладки. Оставлено заглушкой, чтобы старые вызовы ничего не ломали."""
+        return False
 
     def _reset_to_first(self, url: str):
         """Оставить/сделать единственную вкладку с адресом url."""
@@ -460,39 +441,14 @@ class Chrome:
             return False
 
     def _activate_leftmost_ui(self):
-        """Вкладку программы — на первое место слева и в фокус."""
+        """Фокус на вкладку окна программы, без закрытия чужих вкладок."""
         import requests
         ui = next((t for t in self.tabs() if "127.0.0.1" in t["url"]), None)
-        if not ui:
-            return
-        requests.get(f"{self._cdp_port}/json/activate/{ui['id']}", timeout=3)
-        try:
-            self.driver.switch_to.window(ui["id"])
-        except Exception:
-            pass
-        if ui["order"] != 0:
-            self._move_tab_after_ui(ui["id"])
-
-    def _move_tab_after_ui(self, tab_id):
-        """Переставить вкладку сразу после вкладки программы (если она не там).
-
-        Chrome не даёт переместить таб по CDP; используем приём «пересоздание»:
-        вкладка откр��вается заново справа от программы — так порядок всегда
-        [Окно программы] | [поиск Авито].
-        """
-        try:
-            tabs = self.tabs()
-            ui = next((t for t in tabs if "127.0.0.1" in t["url"]), None)
-            target = next((t for t in tabs if t["id"] == tab_id), None)
-            if not ui or not target or target["order"] == ui["order"] + 1:
-                return
-            url = target["url"]
-            requests_ = __import__("requests")
-            requests_.get(f"{self._cdp_port}/json/close/{tab_id}", timeout=3) if not target["active"] else None
-            self._activate_leftmost_ui()  # программа — первая
-            self.new_tab(url)             # новая вкладка — в крайнюю правую позицию
-        except Exception:
-            pass
+        if ui:
+            try:
+                requests.get(f"{self._cdp_port}/json/activate/{ui['id']}", timeout=3)
+            except Exception:
+                pass
 
     def _close_tab(self, tab_id):
         """Закрыть вкладку по id. Если активна — сначала переключаемся на другую, потом закрываем."""
@@ -560,6 +516,118 @@ class Chrome:
             return True
         except Exception:
             return False
+
+    def find_tab_id(self, url: str) -> str | None:
+        """Target id вкладки по точному адресу (без Selenium)."""
+        for t in self._targets():
+            if (t.get("url") or "") == url:
+                return t["id"]
+        return None
+
+    def duplicate_current_tab(self, keep_url: str | None = None) -> str | None:
+        """Открыть в новой вкладке КОПИЮ текущей страницы. Возвращает target id копии (или None).
+
+        Вкладка пользователя не меняется (остаётся на своём адресе). Возвращает успех.
+        """
+        import requests
+        src_url = keep_url or self.current_page_url()
+        if not src_url:
+            return None
+        src = next((t for t in self._targets() if (t.get("url") or "") == src_url), None)
+        if src:
+            for _ in range(10):
+                try:
+                    requests.get(f"{self._cdp_port}/json/activate/{src['id']}", timeout=3)
+                    self.driver.switch_to.window(src["id"])
+                except Exception:
+                    pass
+                if (self._ws_tab() or {}).get("id") == src["id"]:
+                    break
+                time.sleep(0.2)
+            time.sleep(0.4)
+        before = {t["id"] for t in self._targets()}
+        try:
+            self.driver.switch_to.new_window("tab")
+        except Exception:
+            return None
+        # Новая вкладка должна ОТКРЫТЬ ТУ ЖЕ страницу (копия). Иначе Selenium сам откроет
+        # в ней about:blank и сразу закроет её — WebSocket-переход в такую вкладку пропадает.
+        new_t = None
+        for _ in range(60):
+            for t in self._targets():
+                if t["id"] not in before and (t.get("url") or "") == src_url:
+                    new_t = t
+                    break
+            if new_t:
+                break
+            time.sleep(0.1)
+        if not new_t:  # Chrome ещё не догрузил адрес — берём новую пустую и переходим сами
+            for _ in range(40):
+                cand = [t for t in self._targets() if t["id"] not in before]
+                if cand:
+                    new_t = cand[0]
+                    break
+                time.sleep(0.1)
+        if not new_t:
+            return None
+        if not (new_t.get("url") or "").startswith(("about:blank", "chrome://newtab")) and new_t.get("url") != src_url:
+            return new_t["id"]
+        self._ws_send(new_t["webSocketDebuggerUrl"], "Page.navigate", {"url": src_url}, wait_result=False)
+        try:
+            self.driver.switch_to.window(new_t["id"])
+        except Exception:
+            pass
+        time.sleep(1.5)
+        return new_t["id"]
+
+    def navigate_tab(self, tab_id: str, url: str, stop_check=None, timeout: float = 30.0) -> bool:
+        """CDP-переход ИМЕННО в указанной (рабочей) вкладке, даже если активна другая."""
+        tab = next((t for t in self._targets() if t["id"] == tab_id), None)
+        if not tab:
+            return False
+        ws_url = tab["webSocketDebuggerUrl"]
+        self._ws_send(ws_url, "Page.navigate", {"url": url}, wait_result=False)
+        end = time.time() + timeout
+        while time.time() < end:
+            if stop_check and stop_check():
+                raise StoppedError("остановлено пользователем")
+            try:
+                v = self.eval_in_tab(tab_id, "document.readyState + '|' + document.querySelectorAll('[data-marker=\"item\"]').length") or ""
+            except Exception:
+                v = ""
+            state, _, cnt = v.partition("|")
+            if state == "complete" and cnt.isdigit() and int(cnt) > 0:
+                return True
+            time.sleep(0.3)
+        return False
+
+    def navigate_to_current(self, url: str, stop_check=None, timeout: float = 30.0) -> bool:
+        """CDP-переход в активной (рабочей) вкладке — вкладка пользователя не тронута."""
+        tab = self._ws_tab() or {}
+        ws_url = tab.get("webSocketDebuggerUrl")
+        if not ws_url:
+            return False
+        try:
+            self._ws_send(ws_url, "Page.navigate", {"url": url}, wait_result=False)
+        except Exception:
+            return False
+        end = time.time() + timeout
+        last = time.time()
+        while time.time() < end:
+            if stop_check and stop_check():
+                raise StoppedError("остановлено пользователем")
+            try:
+                val = self._ws_send(ws_url, "Runtime.evaluate", {
+                    "expression": "document.readyState + '|' + document.querySelectorAll('[data-marker=\"item\"]').length",
+                    "returnByValue": True}) or {}
+                v = ((val.get("result") or {}).get("value")) or ""
+            except Exception:
+                v = ""
+            state, _, cnt = v.partition("|")
+            if state == "complete" and cnt.isdigit() and int(cnt) > 0:
+                return True
+            time.sleep(0.3)
+        return False
 
     def _ws_tab(self):
         """WebSocket URL текущей (активной) вкладки — для прямого CDP без Selenium."""
@@ -665,6 +733,49 @@ class Chrome:
         if "exceptionDetails" in rs:
             raise RuntimeError(str(rs["exceptionDetails"].get("text"))[:200])
         return inner.get("value")
+
+    def open_temp_tab(self, url: str) -> str | None:
+        """Открыть временную вкладку для сбора (новая справа). Возвращает её target id."""
+        before = {t["id"] for t in self._targets()}
+        if not self.new_tab(url):
+            return None
+        for _ in range(20):
+            new = [t for t in self._targets() if t["id"] not in before]
+            if new:
+                return new[0]["id"]
+            time.sleep(0.1)
+        return None
+
+    def close_temp_tab(self, tab_id: str | None):
+        if not tab_id:
+            return
+        try:
+            self._ws_send(f"ws://{DEBUG_HOST}:{DEBUG_PORT}/devtools/page/{tab_id}", "Page.close", {})
+        except Exception:
+            pass
+        self._close_tab(tab_id)
+
+    def click_next_tab(self, tab_id: str) -> bool:
+        """Клик «следующая страница» в указанной (рабочей) вкладке — даже если она не активна."""
+        tab = next((t for t in self._targets() if t["id"] == tab_id), None)
+        if not tab:
+            return False
+        js = ("(() => { const b = document.querySelector('[data-marker=\"pagination-button/nextPage\"]');"
+              " if (!b) return false; b.click(); return true; })()")
+        try:
+            rs = self._ws_send(tab["webSocketDebuggerUrl"], "Runtime.evaluate",
+                               {"expression": js, "returnByValue": True}) or {}
+            return ((rs.get("result") or {}).get("value")) is True
+        except Exception:
+            return False
+
+    def eval_in_tab(self, tab_id: str, expression: str):
+        tab = next((t for t in self._targets() if t["id"] == tab_id), None)
+        if not tab:
+            return None
+        rs = self._ws_send(tab["webSocketDebuggerUrl"], "Runtime.evaluate",
+                           {"expression": expression, "returnByValue": True}) or {}
+        return (rs.get("result") or {}).get("value")
 
     def click_next_page(self) -> bool:
         """Клик по «следующей странице» через CDP. Chrome сам делает переход и обновляет URL."""
@@ -834,12 +945,30 @@ def extract_item(driver, url: str, stop_check=None) -> dict:
                 pass
         done["v"] = True
 
-    # переход через CDP: возвращается мгновенно; ждём, пока страница объявления отдаст свои данные
-    try:
-        driver.execute_cdp_cmd("Page.navigate", {"url": url})
-    except Exception:
-        th = threading.Thread(target=nav, daemon=True)
-        th.start()
+    # переход — в РАБОЧЕЙ вкладке (по id), чтобы не менять вкладку пользователя
+    if tab_id:
+        try:
+            driver.execute_cdp_cmd("Target.activateTarget", {"targetId": tab_id})
+        except Exception:
+            pass
+        try:
+            ws = f"ws://{DEBUG_HOST}:{DEBUG_PORT}/devtools/page/{tab_id}"
+            from websocket import create_connection
+            import json as _j
+            c = create_connection(ws, timeout=3)
+            c.send(_j.dumps({"id": 1, "method": "Page.navigate", "params": {"url": url}}))
+            c.close()
+        except Exception:
+            try:
+                driver.execute_cdp_cmd("Page.navigate", {"url": url})
+            except Exception:
+                pass
+    else:
+        try:
+            driver.execute_cdp_cmd("Page.navigate", {"url": url})
+        except Exception:
+            th = threading.Thread(target=nav, daemon=True)
+            th.start()
     human_sleep(0.6, 1.2, stop_check)
     data = None
     for attempt in range(20):  # до ~10 с

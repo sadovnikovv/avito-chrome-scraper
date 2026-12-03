@@ -271,7 +271,14 @@ $("portableProfile").onchange = async () => {
   } catch (e) { toast(e.message, true); }
 };
 
-window.addEventListener("error", (e) => console.error("UI error:", e.message));
+function reportUiError(msg, src) {
+  try {
+    navigator.sendBeacon("/api/ui-error?token=" + encodeURIComponent(TOKEN),
+      new Blob([JSON.stringify({ message: String(msg), where: src, url: location.href })], { type: "application/json" }));
+  } catch (_) {}
+}
+window.addEventListener("error", (e) => { console.error("UI error:", e.message); reportUiError(e.message, e.filename + ":" + e.lineno); });
+window.addEventListener("unhandledrejection", (e) => { console.error("UI rej:", e.reason); reportUiError("rejection: " + (e.reason && e.reason.message || e.reason), "promise"); });
 refreshStatus();
 loadHistory();
 loadProfileInfo();
