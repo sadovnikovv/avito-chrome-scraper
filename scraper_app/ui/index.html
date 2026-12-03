@@ -50,18 +50,33 @@
 
     <section class="card">
       <h2>Профиль Chrome</h2>
-      <p class="muted small">Экспорт сохраняет вход в Авито и куки Chrome в один файл для переноса на другой компьютер.
-        Перед импортом закройте Chrome.</p>
+      <p class="muted small">Вход в Авито, пароли и история Chrome хранятся в профиле программы и сохраняются между запусками.
+        Здесь можно перенести профиль на другой компьютер.</p>
+
+      <div class="field">
+        <span class="field-label">Папка профиля</span>
+        <code class="path" id="profileDir">…</code>
+      </div>
+
+      <div class="field">
+        <label class="switch-row"><input type="checkbox" id="portableProfile"> <span>Хранить профиль в папке программы</span></label>
+        <code class="path" id="programDir">…</code>
+        <p class="muted small">Удобно для переноса на флешке. Применяется после перезапуска программы.</p>
+        <p class="muted small" id="portableNote"></p>
+      </div>
+
+      <div class="field">
+        <label class="switch-row"><input type="checkbox" id="profilePicker"> <span>Если Chrome открыт с другим профилем — закрыть его</span></label>
+        <p class="muted small">Иначе Chrome при запуске подхватит чужой профиль, и вход в Авито не загрузится.</p>
+      </div>
+
       <div class="row">
         <button class="btn ghost" id="btnExportProfile">Экспорт профиля</button>
         <label class="btn ghost file-btn">Импорт профиля<input type="file" id="fileProfile" accept=".zip" hidden></label>
       </div>
-      <h2 class="mt">Память браузера</h2>
-      <p class="muted small">Куки сессий, пароли и история Chrome сохраняются между запусками автоматически.
-        Профиль: <code id="profileDir">…</code></p>
-      <label class="check"><input type="checkbox" id="portableProfile"> Хранить профиль в папке программы (<span id="programDir">…</span>)
-        — для переноса на флешке</label>
-      <p class="muted small" id="portableNote"></p>
+      <p class="muted small">Экспорт — один zip с входом, куками и историей. Chrome на пару секунд закроется и откроется снова.
+        Импорт заменяет текущий профиль (программа закрывает Chrome и проверяет архив).</p>
+
       <h2 class="mt">Прошлые запуски</h2>
       <div id="history" class="history"></div>
     </section>

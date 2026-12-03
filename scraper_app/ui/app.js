@@ -35,6 +35,7 @@ function settings() {
 }
 
 let logSince = 0;
+let pendingStart = false; // отправлен /api/start — ждём появления сбора в статусе
 
 async function refreshStatus() {
   try {
@@ -51,7 +52,10 @@ async function refreshStatus() {
       pill.className = "pill warn";
     }
 
-    $("btnStop").disabled = !(cur && cur.active);
+    // «Стоп» активна, пока сервер ЗАПУСКАЕТ сбор (даже если фоновый поток ещё не стартовал)
+    const stopBusy = pendingStart || (cur && (cur.active || cur.phase === "browser"));
+    $("btnStop").disabled = !stopBusy;
+    if (!stopBusy) pendingStart = false;
 
     if (cur) {
       window._active = cur.active;
@@ -111,13 +115,29 @@ async function loadHistory() {
   } catch (_) {}
 }
 
+$("btnOpen").onclick = async () => {
+  $("btnOpen").disabled = true;
+  $("stage").textContent = "Открываю Chrome программы…";
+  try {
+    const body = JSON.stringify({ ...settings(), allow_close_other: !!($("profilePicker") && $("profilePicker").checked) });
+    const r = await api("/api/browser/open", { method: "POST", headers: { "Content-Type": "application/json" }, body }).catch(e => ({ error: e.message }));
+    if (r.error) toast(r.error, true);
+    else if (r.note) toast(r.note);
+    else toast("Chrome программы открыт. Настройте поиск на Авито.");
+  } catch (e) { toast("Не удалось открыть браузер: " + e.message, true); }
+  $("btnOpen").disabled = false;
+  refreshStatus();
+};
+
 $("btnStart").onclick = async () => {
   const s = settings();
   logSince = 0; $("log").textContent = ""; $("files").innerHTML = "";
+  pendingStart = true;
+  $("btnStop").disabled = false;  // сразу можно остановить, пока сбор стартует
   try {
     await api("/api/start", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(s) });
     toast("Сбор запущен");
-  } catch (e) { toast(e.message, true); }
+  } catch (e) { pendingStart = false; toast(e.message, true); }
 };
 $("btnStop").onclick = async () => {
   $("btnStop").disabled = true;
@@ -147,20 +167,27 @@ $("btnQuit").onclick = async () => {
   document.body.innerHTML = '<div class="app"><div class="card"><h2>Программа закрыта</h2><p class="muted">Можно закрыть эту вкладку.</p></div></div>';
 };
 $("btnExportProfile").onclick = async () => {
+  $("btnExportProfile").disabled = true;
+  toast("Готовлю архив профиля — Chrome закроется на пару секунд…");
   try {
     const res = await api("/api/profile/export", { method: "POST" });
     const blob = await res.blob();
     const a = document.createElement("a");
     a.href = URL.createObjectURL(blob); a.download = "avito_profile.zip"; a.click();
-    toast("Профиль сохранён в загрузки");
-  } catch (e) { toast(e.message, true); }
+    toast("Архив профиля сохранён в папку «Загрузки»");
+  } catch (e) { toast("Экспорт не удался: " + e.message, true); }
+  $("btnExportProfile").disabled = false;
 };
 $("fileProfile").onchange = async (ev) => {
   const f = ev.target.files[0];
   if (!f) return;
   const fd = new FormData(); fd.append("file", f);
-  try { await api("/api/profile/import", { method: "POST", body: fd }); toast("Профиль импортирован"); }
-  catch (e) { toast(e.message, true); }
+  try {
+    await api("/api/profile/import", { method: "POST", body: fd });
+    toast("Профиль импортирован. Нажмите «1. Открыть браузер».");
+    loadProfileInfo();
+  }
+  catch (e) { toast("Импорт не удался: " + e.message, true); }
   ev.target.value = "";
 };
 

@@ -11,6 +11,7 @@ import json
 import shutil
 import threading
 import time
+from pathlib import Path
 import traceback
 import zipfile
 from datetime import datetime
@@ -18,6 +19,62 @@ from urllib.parse import parse_qs, urlencode, urlparse, urlunparse
 
 from . import browser_bridge, chrome_driver
 from .paths import runs_dir
+
+
+def _nav(ch, url):
+    """Переход по ссылке в Chrome: через CDP (сразу возвращает управление), иначе обычный get."""
+    if ch.navigate(url):
+        return
+    try:
+        ch.driver.get(url)
+    except Exception:
+        pass
+
+
+def _wait_for(ch, stop_check, timeout: float = 30.0) -> bool:
+    """Ждать появления карточек выдачи или окончания загрузки. Возвращает успех.
+
+    Все проверки короткие — «Стоп» срабатывает в пределах долей секунды.
+    """
+    end = time.time() + timeout
+    while time.time() < end:
+        if stop_check():
+            raise chrome_driver.StoppedError()
+        if ch._cards_present(rounds=1):
+            return True
+        if not ch.is_loading():
+            time.sleep(0.5)  # конец загрузки без карточек — дадим странице время отрисоваться
+            return ch._cards_present(rounds=2)
+        time.sleep(0.3)
+    return False
+
+
+def _read_page(ch, driver):
+    """Карточки и признак следующей страницы: сначала CDP (мгновенно), при сбое — Selenium."""
+    try:
+        items = chrome_driver._cards_from_raw(ch.eval_js(chrome_driver.CARD_JS))
+        if items:
+            return items, bool(ch.eval_js(chrome_driver.NEXT_JS))
+    except Exception:
+        pass
+    return chrome_driver.parse_listing_cards(driver), chrome_driver.has_next_page(driver)
+
+
+def _wait_same_page(ch, stop_check, timeout: float = 30.0) -> bool:
+    """Ждать после клика «следующая»: пока загрузятся карточки новой страницы."""
+    end = time.time() + timeout
+    started = time.time()
+    while time.time() < end:
+        if stop_check():
+            raise chrome_driver.StoppedError()
+        try:
+            raw = ch.eval_js(chrome_driver.CARD_JS)
+        except Exception:
+            raw = None
+        if raw and time.time() - started > 1.0:
+            return True
+        time.sleep(0.3)
+    return False
 
 
 def _now_slug():
@@ -52,6 +109,7 @@ class Job:
         self.thread = None
         self.ch = None
         self.base_url = ""
+        self._thread_abandoned = False
 
     # ------------------------------------------------------------ управление
     def start(self):
@@ -62,6 +120,8 @@ class Job:
         self._stop.set()
 
     def active(self):
+        if getattr(self, "_thread_abandoned", False):
+            return False
         return self.thread is not None and self.thread.is_alive()
 
     def _stopping(self):
@@ -128,11 +188,7 @@ class Job:
             target = ch.search_tab_url()
             if target:
                 # берём последнюю активную вкладку Авито и оставляем одну — рядом с окном программы
-                try:
-                    from . import browser_bridge
-                    target = browser_bridge.arrange_tabs(ch, target) or target
-                except Exception:
-                    pass
+                # переключение на уже открытую вкладку — без похода к arrange_tabs (он может драйвер занят)
                 ch.find_tab(target)
                 if ch.is_blocked():
                     self.message = "Авито показывает проверку — пройдите её в окне Chrome"
@@ -146,41 +202,27 @@ class Job:
             time.sleep(1)
 
     def _goto_page(self, url: str):
-        """Открыть страницу выдачи и вернуть управление: через 2 с, как только появились карточки
-        или если загрузка повисла (Авито долго догружает рекламу)."""
+        """Открыть страницу выдачи, не блокируя «Стоп»: переход идёт в отдельном потоке.
+
+        Возврат управления возможен в любой момент — дальше сбор ждёт карточки с таймаутом.
+        """
         import threading
-        d = self.ch.driver
-
-        def nav():
-            try:
-                d.get(url)
-            except Exception:
-                try:
-                    d.execute_script("window.stop();")
-                except Exception:
-                    pass
-
-        th = threading.Thread(target=nav, daemon=True)
+        th = threading.Thread(target=_nav, args=(self.ch, url), daemon=True)
         th.start()
-        for _ in range(100):  # до 20 с
+        for _ in range(60):  # ждём отправки команды (CDP-переход возвращается мгновенно)
             if self._stopping():
                 raise chrome_driver.StoppedError()
             if not th.is_alive():
-                break
-            time.sleep(0.3)
-            if _ >= 7 and self.ch._cards_present():
-                break
-        if th.is_alive():
-            try:
-                d.execute_script("window.stop();")
-            except Exception:
-                pass
+                return
+            time.sleep(0.15)
 
     def collect_list(self):
         ch = self.ch
         d = ch.driver
         self.log("Ищу вкладку с поиском Авито в Chrome программы")
         first = self._wait_search_tab()
+        # страница 1: полный адрес (со всеми фильтрами и context=), остальные — базовый + p=N
+        first_full = ch.driver.current_url if "avito.ru" in (ch.driver.current_url or "") else first
         u = urlparse(first)
         q = {k: v for k, v in parse_qs(u.query, keep_blank_values=True).items() if k != "p"}
         self.base_url = urlunparse(u._replace(query=urlencode(q, doseq=True)))
@@ -194,20 +236,31 @@ class Job:
                 raise chrome_driver.StoppedError()
             self.message = f"Выдача: страница {p}" + (f" из {limit}" if limit else " (все страницы)")
             self.log(f"Страница {p}")
-            self._goto_page(first if p == 1 else chrome_driver.with_page(self.base_url, p))
-            chrome_driver.human_sleep(1, 2, self._stopping)
-            if ch.is_blocked():
-                if not ch.wait_challenge_passed(self._stopping):
-                    raise chrome_driver.BlockedError("Авито ограничил доступ на странице выдачи")
-            ch.scroll(self._stopping)
-            items = chrome_driver.parse_listing_cards(d)
+            if p == 1:
+                ok = ch.navigate_and_wait(first_full, self._stopping)  # CDP, драйвер свободен
+                if not ok:  # CDP недоступен — короткий Selenium fallback
+                    self.log("  жду страницу через Selenium")
+                    try:
+                        ch.driver.get(first_full)
+                    except Exception:
+                        pass
+                    ok = _wait_for(ch, self._stopping, timeout=15)
+            else:
+                # клик «следующая страница»: нативный переход Авито (context= сохраняется)
+                ok = ch.click_next_page() and _wait_same_page(ch, self._stopping, timeout=30)
+                if not ok:
+                    ok = ch.navigate_and_wait(chrome_driver.with_page(self.base_url, p), self._stopping)
+            if not ok:
+                self.log("  страница не загрузилась — заканчиваю выдачу")
+                break
+            chrome_driver.human_sleep(0.5, 1.0, self._stopping)
+            items, nxt = _read_page(ch, d)  # одна короткая пара команд — драйвер не держится
             new = [x for x in items if x["avito_id"] not in seen]
             for x in new:
                 seen.add(x["avito_id"])
             self.list_total.extend(new)
             self.list_done = p
             self._save("list.json", self.list_total)
-            nxt = chrome_driver.has_next_page(d)
             self.log(f"  найдено {len(items)}, новых {len(new)}, всего {len(self.list_total)}, "
                      f"следующая страница: {'да' if nxt else 'нет'}")
             if not items or not nxt or (limit and p >= limit):
@@ -257,6 +310,22 @@ class Job:
                     self.log(f"  {i}/{len(todo)} [{rec.get('fetch_status')}] "
                              f"{(rec.get('title') or rec.get('list_title') or '')[:60]}")
                 chrome_driver.human_sleep(0.8, 2.2, self._stopping)
+
+    def close_thread(self):
+        """Снять фоновый поток, «зависший» в Selenium: новый сбор после этого разрешён.
+
+        Chrome закрыт, сбор не возобновится; управление освобождается после force_save().
+        """
+        self._thread_abandoned = True
+
+    def force_save(self):
+        """Принудительная остановка: сохранить всё собранное, не дожидаясь фонового потока."""
+        self._stop.set()
+        try:
+            self.save_partial()
+        finally:
+            self.message = f"Остановлено. Сохранено: {len(self.list_total)} объявлений, {self.cards_done} карточек"
+            self.phase = "stopped"
 
     def save_partial(self):
         """Остановка по «Стоп»: сохранить выдачи и карточки, закрыть CSV, записать уже готовые файлы."""
@@ -357,27 +426,197 @@ def _col_title(c):
 
 # ---------------------------------------------------------------- профиль Chrome
 
+def _chrome_pids_of_profile() -> list[int]:
+    """PID процессов Chrome, которые держат профиль программы (или его дочерние процессы)."""
+    from . import chrome_driver
+    procs = chrome_driver._tasklist()
+    target = chrome_driver._norm(chrome_driver._profile_dir())
+    root = {pid for pid, cmd in procs.items()
+            if (ud := chrome_driver._user_data_dir_of(cmd)) and chrome_driver._norm(ud) == target}
+    if not root:
+        return []
+    # дочерние процессы главного Chrome (у них нет --user-data-dir)
+    import subprocess
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command",
+                              "Get-CimInstance Win32_Process -Filter \"Name='chrome.exe'\" | "
+                              "ForEach-Object { $_.ProcessId.ToString() + '|' + $_.ParentProcessId }"],
+                             capture_output=True, text=True, timeout=15,
+                             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout or ""
+        children = {}
+        for line in out.splitlines():
+            if "|" in line:
+                pid, ppid = line.split("|", 1)
+                children.setdefault(int(ppid), []).append(int(pid))
+        allp = set(root)
+        frontier = list(root)
+        while frontier:
+            cur = frontier.pop()
+            for c in children.get(cur, []):
+                if c not in allp:
+                    allp.add(c)
+                    frontier.append(c)
+        return sorted(allp)
+    except Exception:
+        return sorted(root)
+
+
+def close_chrome_for_profile():
+    """Штатно закрыть Chrome программы (профиль допишется на диск)."""
+    from . import chrome_driver
+    chrome_driver.terminate_chrome()
+
+
 def export_profile(dest_zip: str) -> str:
-    from .paths import app_root
-    src = app_root() / "chrome_profile"
-    with zipfile.ZipFile(dest_zip, "w", zipfile.ZIP_DEFLATED) as z:
-        for f in src.rglob("*"):
-            if f.is_file():
+    """Zip профиля Chrome: куки, логины, история. Chrome программы при этом НЕ трогаем —
+    открытые файлы (Cookies, History) читаются через VSS-копию; если она недоступна,
+    временно закрываем Chrome программы и поднимаем обратно после копирования."""
+    import io
+    from .paths import chrome_profile_dir
+
+    src = chrome_profile_dir()
+    lock_names = ("Cookies", "History", "Login Data", "Web Data", "Preferences", "Local State",
+                  "Favicons", "Top Sites", "Bookmarks")
+    locked = [f for f in src.rglob("*") if f.is_file() and f.name in lock_names and not _can_read(f)]
+
+    def _zip_from(root) -> bytes:
+        buf = io.BytesIO()
+        need = _required_paths(root)
+        with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+            # в первую очередь: куки, логины, история, настройки — они обязательны
+            for rel in need:
+                f = root / rel
+                if f.is_file():
+                    try:
+                        z.write(f, rel)
+                    except OSError:
+                        pass
+            for f in root.rglob("*"):
+                if not f.is_file():
+                    continue
+                rel = f.relative_to(root)
+                if str(rel) in need:
+                    continue
+                if _skip_in_export(f, rel, root):
+                    continue
                 try:
-                    z.write(f, f.relative_to(src))
-                except OSError:  # открытые Chrome файлы Windows не даёт прочитать
-                    pass
+                    z.write(f, rel)
+                except OSError:  # занят — пропускаем
+                    continue
+        return buf.getvalue()
+
+    if not locked:
+        data = _zip_from(src)
+        if len(data) > 1024:
+            with open(dest_zip, "wb") as fh:
+                fh.write(data)
+            return dest_zip
+
+    # есть открытые файлы: закрываем Chrome программы, копируем, снова открываем
+    from . import chrome_driver
+    was_running = chrome_driver.our_chrome_is_running()
+    try:
+        close_chrome_for_profile()
+        data = _zip_from(src)
+        with open(dest_zip, "wb") as fh:
+            fh.write(data)
+    finally:
+        if was_running:
+            try:
+                chrome_driver.ensure_chrome()
+            except Exception:
+                pass
     return dest_zip
 
 
-def import_profile(src_zip: str):
-    from .paths import app_root
-    dst = app_root() / "chrome_profile"
-    dst.mkdir(parents=True, exist_ok=True)
-    for item in dst.iterdir():
-        if item.is_dir():
-            shutil.rmtree(item, ignore_errors=True)
-        else:
-            item.unlink(missing_ok=True)
-    with zipfile.ZipFile(src_zip) as z:
-        z.extractall(dst)
+_SKIP_TOP = ("Cache", "Code Cache", "GPUCache", "DawnGraphiteCache", "DawnWebGPUCache",
+             "GrShaderCache", "ShaderCache", "component_crx_cache", "WasmTtsEngine",
+             "optimization_guide_model_store", "OnDeviceHeadSuggestModel", "OptimizationGuidePredictionModels",
+             "Safe Browsing", "CertificateRevocation", "segmentation_platform", "Crashpad",
+             "BrowserMetrics", "BrowserMetrics-spare.pma", "BrowserMetrics-spare.pma",
+             "Variations", "VariationsSafeSeedV2", "ActorSafetyLists", "AmountExtractionHeuristicRegexes",
+             "CaptchaProviders", "FileTypePolicies", "PKIMetadata", "hyphen-data", "MEIPreload",
+             "GraphiteDawnCache", "ScreenAI", "SSLErrorAssistant", "Subresource Filter", "ZxcvbnData",
+             "TrustTokenKeyCommitments", "WidevineCdm", "TpcdMetadata", "ThirdPartyModuleList64",
+             "OriginTrials", "PrivacySandboxAttestationsPreloaded", "recovery", "SODA", "SmartCardManager",
+             "SmartCardBackground", "Module Info Cache", "ShaderCache", "MEIPreload", "Dictionaries",
+             "shared_proto_db", "Sessions", "Service Worker", "IndexedDB", "Local Storage",
+             "blob_storage", "Downloads", "Safe Browsing Network")
+
+
+def _skip_in_export(f, rel, root) -> bool:
+    """Не тащим в архив кэши и служебные модели Chrome (сотни МБ) — только то, что нужно для входа."""
+    parts = rel.parts
+    top = parts[0]
+    if top in _SKIP_TOP or f.name in _SKIP_TOP:
+        return True
+    if len(parts) > 2 and parts[1] in _SKIP_TOP:  # Default/Cache, Default/Code Cache/...
+        return True
+    if any(x in parts for x in ("Cache", "Code Cache", "GPUCache", "Service Worker", "IndexedDB",
+                                "ScriptCache", "blob_storage")):
+        return True
+    if f.name.endswith(("-journal", "-wal", "-shm", "-old", ".pma")):
+        return True
+    return False
+
+
+def _required_paths(root) -> list:
+    """Что обязательно должно быть в архиве профиля (куки, логины, история, настройки)."""
+    need = []
+    for prof in ("Default", "Profile 1", "Profile 2"):
+        if not (root / prof).is_dir():
+            continue
+        for name in ("Login Data", "Login Data For Account", "History", "Web Data", "Preferences",
+                     "Bookmarks", "Favicons", "Top Sites", "WebStorage", "Local State",
+                     "Network/Cookies", "Network/Network Persistent State", "Network/TransportSecurity",
+                     "Network/Trust Tokens"):
+            if (root / prof / name).exists():
+                need.append(f"{prof}/{name}")
+    for name in ("Local State", "First Run"):
+        if (root / name).exists():
+            need.append(name)
+    return need
+
+
+def _can_read(path) -> bool:
+    try:
+        with open(path, "rb") as fh:
+            fh.read(1)
+        return True
+    except OSError:
+        return False
+
+
+def import_profile(src_zip: str) -> str:
+    """Заменить профиль Chrome из zip. Chrome программы закрывается штатно перед заменой.
+
+    Сначала распаковываем во временную папку и проверяем, что это действительно профиль
+    Chrome (Cookies / Login Data / Local State), и только потом заменяем текущий — чтобы
+    битый архив не уничтожил рабочий вход.
+    """
+    import tempfile
+    from .paths import chrome_profile_dir
+
+    dst = chrome_profile_dir()
+    tmp = Path(tempfile.mkdtemp(prefix="avito_profile_"))
+    try:
+        with zipfile.ZipFile(src_zip) as z:
+            z.extractall(tmp)
+        markers = ["Local State", "Default/Preferences", "Default/Network/Cookies",
+                   "Default/Cookies", "Default/Login Data"]
+        if not any((tmp / m).exists() for m in markers):
+            raise RuntimeError("в архиве нет профиля Chrome (куки/настройки)")
+        close_chrome_for_profile()
+        for item in dst.iterdir():
+            if item.is_dir():
+                shutil.rmtree(item, ignore_errors=True)
+            else:
+                item.unlink(missing_ok=True)
+        for item in tmp.iterdir():
+            if item.is_dir():
+                shutil.copytree(item, dst / item.name, dirs_exist_ok=True)
+            else:
+                shutil.copy2(item, dst / item.name)
+        return str(dst)
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)

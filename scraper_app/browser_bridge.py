@@ -5,6 +5,7 @@ import threading
 from . import chrome_driver
 
 _lock = threading.RLock()
+import time
 _driver = None
 _proc = None
 
@@ -29,9 +30,19 @@ def get() -> chrome_driver.Chrome:
 UI_PREFIX = "127.0.0.1"
 
 
+APP_PATH = "/?token="  # окно программы: http://127.0.0.1:<порт>/?token=...
+AVITO_START_PATHS = ("", "moskva", "rossiya", "moskva_i_mo")
+
+
 def _is_ui(url: str) -> bool:
-    from . import server
-    return url.startswith(server.ui_url().split("?")[0])
+    """Любая вкладка окна программы (любого запущенного сервера), не только текущего порта."""
+    return "127.0.0.1:" in url and APP_PATH in url
+
+
+def _is_avito_start(u: str) -> bool:
+    from urllib.parse import urlparse as _up
+    p = _up(u)
+    return p.netloc.endswith("avito.ru") and p.path.strip("/") in AVITO_START_PATHS and not p.query
 
 
 # Начало ссылки на форму входа Авито; на главной без входа Авито сам подставляет #login?authsrc=h
@@ -77,10 +88,20 @@ def arrange_tabs(ch, search_url: str | None = None) -> str | None:
 
 
 def ensure_ui_tab(ch, url: str) -> bool:
-    """Ровно одна вкладка программы: есть — перейти к ней, нет — открыть новую слева."""
-    if ch.find_tab(url):
+    """Ровно одна вкладка программы: есть (на любом порту) — перейти/обновить адрес, нет — открыть."""
+    ui = [t for t in ch.tabs() if _is_ui(t["url"])]
+    if ui:
+        if ui[0]["url"] != url:
+            from urllib.parse import urlparse as _up
+            if _up(ui[0]["url"]).port != _up(url).port:  # старый порт: новый сервер живёт на другом
+                import requests
+                try:
+                    requests.get(f"http://127.0.0.1:{chrome_driver.DEBUG_PORT}/json/close/{ui[0]['id']}", timeout=3)
+                except Exception:
+                    pass
+                return ch.new_tab(url)
         return True
-    return ch.new_tab(url, first=True)
+    return ch.new_tab(url)
 
 
 def open_avito() -> chrome_driver.Chrome:
@@ -108,12 +129,16 @@ def open_avito() -> chrome_driver.Chrome:
                 ch.ensure_tab(AVITO_START)
             else:
                 tab = avito[0]
-                u = urlparse(tab["url"])
-                start_page = (u.path.strip("/") in ("", "moskva", "rossiya"))
-                if start_page and "#login" not in tab["url"]:
+                if _is_avito_start(tab["url"]) and "#login" not in tab["url"]:
                     # не входил: показать форму входа (при входе Авито сохранит куки в профиль программы)
                     ch.find_tab(tab["url"])
                     ch.driver.get(AVITO_START)
+            # одна вкладка программы: лишние «окна» (в т.ч. от старых запусков) закрываем
+            ui_tabs = [t for t in ch.tabs() if _is_ui(t["url"])]
+            keep = next((t for t in ui_tabs if t["url"] == server.ui_url()), ui_tabs[0] if ui_tabs else None)
+            for t in ui_tabs:
+                if keep and t["id"] != keep["id"]:
+                    ch._close_tab(t["id"])
             ch.find_tab(server.ui_url())
         except Exception:
             pass
@@ -125,15 +150,25 @@ def open_ui_tab(url: str) -> bool:
     with _lock:
         ch = get()
         try:
-            tabs = ch.tabs()
-            ui_tabs = [t for t in tabs if "127.0.0.1" in t["url"]]
-            if not ui_tabs:
-                ch.new_tab(url, first=True)
-            else:
-                keep = ui_tabs[-1]["id"]
-                for t in ui_tabs[:-1]:
+            ui_tabs = [t for t in ch._targets() if "127.0.0.1" in t["url"]]
+            cur = next((t for t in ui_tabs if t["url"] == url), ui_tabs[0] if ui_tabs else None)
+            if not cur:
+                return ch.new_tab(url)
+            need_new = cur["url"] != url
+            if need_new:
+                # открываем актуальную вкладку, затем закрываем все старые (включая устаревшую)
+                ch.find_tab(cur["url"])
+                if not ch.new_tab(url):
+                    return False
+                time.sleep(0.6)
+                for t in ch._targets():
+                    if "127.0.0.1" in t["url"] and t["url"] != url:
+                        ch._close_tab(t["id"])
+                return True
+            for t in ui_tabs:
+                if t["id"] != cur["id"]:
                     ch._close_tab(t["id"])
-                ch.find_tab(url)
+            ch.find_tab(url)
             return True
         except Exception:
             return False

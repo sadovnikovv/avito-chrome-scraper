@@ -2,6 +2,8 @@
 """Локальный веб-сервер: UI + API. Слушает только 127.0.0.1, доступ по токену из адреса."""
 import os
 import secrets
+import time
+import zipfile
 import socket
 import threading
 import webbrowser
@@ -24,10 +26,11 @@ def _token_file():
 
 
 def _load_or_make_token() -> str:
-    """Постоянный токен в папке данных: адрес <?token=...> работает и после перезапуска программы."""
-    env = os.environ.get("AVITO_SERVER_TOKEN")
-    if env:
-        return env
+    """Постоянный токен в папке данных: адрес <?token=...> работает и после перезапуска программы.
+
+    AVITO_SERVER_TOKEN принудительно НЕ используется: иначе одноразовый токен из старого
+    процесса оставлял «мертвые» адреса и приводил к дублям вкладок программы.
+    """
     f = _token_file()
     try:
         if f and f.exists() and f.read_text(encoding="utf-8").strip():
@@ -121,12 +124,39 @@ def _on_job_finish(job):
 @app.post("/api/stop")
 def stop():
     with _lock:
-        if _current:
-            _current.stop()
+        job = _current
+    print("[STOP] получена команда остановки", flush=True)
+    if job:
+        job.stop()
+        # если поток «завис» на ответе Chrome, через 20 с принудительно сохраняем и отпускаем управление
+        def _force():
+            print("[STOP] фоновый поток не завершился — принудительное сохранение через 6 с", flush=True)
+            for _ in range(12):  # 6 с — если сбор не успел остановиться сам, сохраняем принудительно
+                if not job.active():
+                    return
+                time.sleep(0.5)
+            job.force_save()
+            job.close_thread()
+            # драйвер Chrome мог зависнуть на переходе: останавливаем загрузку и отключаемся
+            try:
+                from . import browser_bridge, chrome_driver
+                ch = browser_bridge._driver
+                if ch and ch.driver:
+                    import threading as _th
+                    _th.Thread(target=lambda: _unstick(ch), daemon=True).start()
+            except Exception:
+                pass
+        import threading as _th
+        _th.Thread(target=_force, daemon=True).start()
     return jsonify(ok=True)
 
 
 # ------------------------------------------------------------------ окно Chrome программы
+def _unstick(ch):
+    """Снять зависшую загрузку страницы, чтобы Chrome перестал «держать» драйвер."""
+    ch.stop_loading()
+
+
 @app.post("/api/browser/open")
 def browser_open():
     """Открыть Chrome программы. Если на машине уже открыт чужой Chrome — сначала предупреждаем,
@@ -243,9 +273,15 @@ def profile_portable():
 @app.post("/api/profile/export")
 def profile_export():
     dest = paths.app_root() / "profile_export.zip"
-    jobs.export_profile(str(dest))
+    try:
+        jobs.export_profile(str(dest))
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error=f"Не удалось сохранить профиль: {e}"), 500
     import io
     data = dest.read_bytes()
+    if len(data) < 1024:
+        dest.unlink(missing_ok=True)
+        return jsonify(error="Профиль пуст или недоступен для чтения. Закройте Chrome и повторите."), 500
     dest.unlink(missing_ok=True)
     from flask import send_file
     return send_file(io.BytesIO(data), as_attachment=True, download_name="avito_profile.zip",
@@ -260,8 +296,14 @@ def profile_import():
     tmp = paths.app_root() / "profile_import.zip"
     f.save(tmp)
     try:
+        if not zipfile.is_zipfile(tmp):
+            return jsonify(error="Файл не похож на экспортированный профиль (.zip)"), 400
         with _lock:
+            if _current and _current.active():
+                return jsonify(error="Идёт сбор — сначала остановите его"), 409
             jobs.import_profile(str(tmp))
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error=f"Импорт не удался: {e}"), 500
     finally:
         tmp.unlink(missing_ok=True)
     return jsonify(ok=True)
@@ -311,7 +353,9 @@ _PORT = None
 
 
 def ui_url() -> str:
-    return f"http://127.0.0.1:{_PORT or pick_port()}/?token={TOKEN}"
+    if not _PORT:
+        raise RuntimeError("сервер ещё не запущен (пустое ui_url)")
+    return f"http://127.0.0.1:{_PORT}/?token={TOKEN}"
 
 
 from werkzeug.serving import make_server

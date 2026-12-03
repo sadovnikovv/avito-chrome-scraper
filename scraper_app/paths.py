@@ -19,6 +19,13 @@ def program_dir() -> Path:
 
 
 PORTABLE_BAT = "AvitoScraper-профиль-рядом.bat"
+PORTABLE_DIR_NAME = "AvitoScraper_данные"
+
+
+def _legacy_portable_root() -> Path | None:
+    """Каталог данных, созданный старой portable-схемой: <папка программы>/AvitoScraper_данные."""
+    p = program_dir() / PORTABLE_DIR_NAME
+    return p if p.is_dir() and not os.environ.get("AVITO_SCRAPER_HOME") else None
 
 
 def portable_mode() -> bool:
@@ -31,7 +38,9 @@ def app_root() -> Path:
     if os.environ.get("AVITO_SCRAPER_HOME"):
         root = Path(os.environ["AVITO_SCRAPER_HOME"])
     elif portable_mode():
-        root = program_dir() / "AvitoScraper_данные"
+        root = program_dir() / PORTABLE_DIR_NAME
+    elif _legacy_portable_root() is not None:
+        root = _legacy_portable_root()  # ранее включённый portable-режим: заново маркер не нужен
     elif sys.platform == "win32":
         root = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "AvitoScraper"
     else:
